@@ -11,7 +11,7 @@
     "check:syntax": "node scripts/check-syntax.mjs",
     "test": "node --test",
     "check:worker": "wrangler deploy --dry-run --minify",
-    "db:init:local": "wrangler d1 execute shotlog --local --file=schema.sql",
+    "db:init:local": "wrangler d1 execute DB --local --file=schema.sql",
     "ci": "npm run check:syntax && npm test && npm run check:worker"
   },
   "devDependencies": {

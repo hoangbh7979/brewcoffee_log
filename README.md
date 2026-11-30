@@ -14,9 +14,9 @@ A dashboard for tracking espresso extraction times from a Casadio Undici machine
 
 ## D1 storage
 
-`shots` is the only application table. The dashboard computes Bangkok-day statistics from its indexed `created_at` ranges. Full-history analysis reads the underlying shots rather than a precomputed daily table.
+`shotlog-clean` is the Cloudflare D1 database configured for the Worker's `DB` binding. It has exactly one table, `shots`. The dashboard computes Bangkok-day statistics from its indexed `created_at` ranges. Full-history analysis reads the underlying shots rather than a precomputed daily table.
 
-`schema.sql` mirrors the production `shots` table and index for fresh local databases. The legacy daily-stats table, trigger, and compatibility view have been removed from production. Wrangler's existing D1 migration metadata and the Durable Object migration are retained.
+`schema.sql` bootstraps the `shots` table and index directly, without a D1 migration ledger or an SQLite sequence table. The original `shotlog` database is retained for rollback and is not the active binding once the release is deployed. The Durable Object migration config is retained separately.
 
 The existing ESP32 continues to send JSON to `/api/ws-ingest` with the `x-api-key` header. The payload is unchanged: `shot_ms`, `brew_counter`, `avg_ms`, and optional `epoch` in seconds. No firmware update is needed for this schema migration.
 

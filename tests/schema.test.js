@@ -16,7 +16,7 @@ test("schema creates only the shots table and its production index", (t) => {
   const db = initialize(t);
   const objects = db.prepare(`
     SELECT type, name, tbl_name FROM sqlite_schema
-    WHERE name NOT LIKE 'sqlite_%'
+    WHERE name <> 'sqlite_autoindex_shots_1'
     ORDER BY type, name
   `).all();
   assert.deepEqual(objects.map(({ type, name, tbl_name }) => [type, name, tbl_name]), [

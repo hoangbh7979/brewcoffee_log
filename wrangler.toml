@@ -8,8 +8,8 @@ directory = "./images"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "shotlog"
-database_id = "1a90d333-1225-47b4-9ec0-bba6070bf6fb"
+database_name = "shotlog-clean"
+database_id = "8ec6b65c-5bde-4320-a6dd-58b29eb58fe1"
 
 [durable_objects]
 bindings = [
