@@ -3,7 +3,6 @@ import { clampInt } from "./format.js";
 import { handleHttpIngest } from "./ingest.js";
 import { corsHeaders, json, methodNotAllowed, text } from "./http.js";
 import { isAllowedOrigin } from "./origin.js";
-import { CLIENT_SCRIPT } from "./page-client.js";
 import { PAGE_STYLES } from "./page-styles.js";
 import { renderHomePage } from "./page.js";
 import { getShotAnalysis, getShotBounds, getShotsForDate, listShots } from "./shots.js";
@@ -47,11 +46,6 @@ async function routeRequest(request, env) {
   if (url.pathname === "/assets/app.css") {
     if (request.method !== "GET") return methodNotAllowed(["GET"]);
     return text(PAGE_STYLES, "text/css; charset=utf-8", 200, { "Cache-Control": "no-store, max-age=0" });
-  }
-
-  if (url.pathname === "/assets/app.js") {
-    if (request.method !== "GET") return methodNotAllowed(["GET"]);
-    return text(CLIENT_SCRIPT, "text/javascript; charset=utf-8", 200, { "Cache-Control": "no-store, max-age=0" });
   }
 
   if (url.pathname === "/") {

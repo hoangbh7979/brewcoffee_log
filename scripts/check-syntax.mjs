@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 const sourceDir = "src";
 const sourceFiles = (await readdir(sourceDir))
   .filter((file) => file.endsWith(".js"))
+  .map((file) => join(sourceDir, file))
   .sort();
 
 if (sourceFiles.length === 0) {
@@ -12,8 +13,9 @@ if (sourceFiles.length === 0) {
   process.exit(1);
 }
 
-for (const file of sourceFiles) {
-  const sourcePath = join(sourceDir, file);
+sourceFiles.push(join("images", "assets", "app.js"));
+
+for (const sourcePath of sourceFiles) {
   const result = spawnSync(process.execPath, ["--check", sourcePath], {
     stdio: "inherit",
   });

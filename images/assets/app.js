@@ -374,8 +374,6 @@ export function applyRealtimeShot(currentState = {}, message = {}) {
 }
 
 function clientApp() {
-  "use strict";
-
   const TARGET_MS = 25_000;
   const BUCKETS = [
     { key: "under20", label: "<20s", name: "Very fast", color: "#899eb7" },
@@ -1058,10 +1056,6 @@ function clientApp() {
   window.addEventListener("online", () => realtime.resume());
   window.addEventListener("pagehide", () => realtime.stop(), { once: true });
   realtime.start();
-
 }
 
-// Wrangler's server bundle annotates function names with __name(...). The
-// dashboard script is serialized into HTML, so provide the no-op browser-side
-// helper explicitly instead of depending on the server bundle's private scope.
-export const CLIENT_SCRIPT = `const __name = (target) => target;\nconst createRealtimeController = ${createRealtimeController.toString()};\nconst applyRealtimeShot = ${applyRealtimeShot.toString()};\n(${clientApp.toString()})();`;
+if (typeof document !== "undefined") clientApp();

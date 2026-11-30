@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { renderHomePage } from "../src/page.js";
-import { CLIENT_SCRIPT } from "../src/page-client.js";
 import { PAGE_STYLES } from "../src/page-styles.js";
+
+const clientSource = readFileSync(new URL("../images/assets/app.js", import.meta.url), "utf8");
 
 test("hero preserves the original headline face and uses continuous orbital motion", () => {
   assert.match(PAGE_STYLES, /\.hero h1 \{[\s\S]*?Georgia, "Times New Roman", serif;/);
@@ -16,7 +18,7 @@ test("bucket mix reuses the planet language with interactive signal rows", () =>
   assert.match(PAGE_STYLES, /@keyframes donut-orbit-outer/);
   assert.match(PAGE_STYLES, /@keyframes donut-orbit-inner/);
   assert.match(PAGE_STYLES, /\.bucket-mix:has\(\.donut-legend-row/);
-  assert.match(CLIENT_SCRIPT, /data-donut-key=/);
+  assert.match(clientSource, /data-donut-key=/);
 });
 
 test("renderHomePage includes a paginated daily log, range controls, and an SSR trend chart", async () => {
@@ -104,7 +106,7 @@ test("renderHomePage includes a paginated daily log, range controls, and an SSR 
   assert.match(html, /id="analysisAll"[^>]*href="\/\?date=2026-08-05&amp;page=2&amp;analysis_all=1&amp;view=daily#analysis"/);
   assert.match(html, /id="bucketMix"/);
   assert.doesNotMatch(html, /distributionList|distributionTotal|<span>Shot distribution<\/span>/);
-  assert.doesNotMatch(CLIENT_SCRIPT, /distributionList|distributionTotal|distribution-row/);
+  assert.doesNotMatch(clientSource, /distributionList|distributionTotal|distribution-row/);
   assert.match(html, /class="donut-chart"/);
   assert.match(html, /class="donut-orbit donut-orbit-one"/);
   assert.match(html, /class="donut-orbit donut-orbit-two"/);
@@ -119,10 +121,8 @@ test("renderHomePage includes a paginated daily log, range controls, and an SSR 
   assert.match(trendChart[1], /class="trend-line"/);
   assert.equal((trendChart[1].match(/class="trend-point"/g) || []).length, 3);
   assert.match(html, /<script nonce="test-nonce">/);
-  assert.match(html, /const __name = \(target\) => target;/);
-  assert.match(html, /const createRealtimeController = function createRealtimeController/);
-  assert.doesNotThrow(() => new Function(CLIENT_SCRIPT));
-  assert.doesNotMatch(html, /src="\/assets\/app\.js/);
+  assert.match(html, /<script type="module" src="\/assets\/app\.js"><\/script>/);
+  assert.doesNotMatch(html, /createRealtimeController|applyRealtimeShot/);
 });
 
 test("renderHomePage keeps small donut shares in the legend instead of overlapping the chart", async () => {

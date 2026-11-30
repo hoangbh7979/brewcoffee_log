@@ -38,12 +38,16 @@ npm run ci
 
 ## Deploy
 
-Run the local tests before deploying. Production already uses the new schema, so redeploying this Worker does not require running SQL or changing the existing `API_KEY` secret.
+Cloudflare Workers Builds deploys from `main`. Its build command is `npm run ci`; do not run any D1 migration command during the build. Production already uses the new schema, so redeploying does not require running SQL or changing the existing `API_KEY` secret. The dashboard JavaScript is a separate Worker static asset at `/assets/app.js` and is not transformed by the Worker minifier.
+
+For a manual deployment, run the local checks first:
 
 ```bash
 npx wrangler deploy --keep-vars
 ```
 
-After deploying, check `/api/health`, the shot log (`/`), the analysis page (`/?view=daily`), and the corresponding `/api/shots` and `/api/analysis` responses for a date with known data. Verify that a real ESP32 shot appears on the dashboard and remains visible after a refresh. A rollback to a Worker that still reads the retired stats object requires recreating its compatibility view first. Do not restore the whole database just to recover the view, since that could undo newer shot inserts.
+After deploying, open the production URL in a browser and confirm the status changes to **Live**. Check the shot log (`/`), its date/bucket/page controls, the analysis page (`/?view=daily`), and the corresponding `/api/health`, `/api/shots`, and `/api/analysis` responses. An authenticated WebSocket `ping` → `pong` verifies ESP32 connectivity without writing test data; a real shot appearing on the dashboard and remaining visible after refresh verifies persistence.
+
+A rollback to a Worker that still reads the retired stats object requires recreating its compatibility view first. Do not restore the whole database just to recover the view, since that could undo newer shot inserts.
 
 The HTTP fallback `POST /api/ingest` also accepts `x-api-key`. The legacy `key` query parameter remains supported, but use the header for new clients.
