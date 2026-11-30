@@ -6,6 +6,19 @@ import { clampInt } from "./format.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SHOT_COLUMNS = "id, created_at, shot_ms, brew_counter, avg_ms";
+const SHOT_BUCKETS = {
+  under20: { column: "under20", predicate: "shot_ms < 20000" },
+  "20to25": { column: "bucket_20_25", predicate: "shot_ms >= 20000 AND shot_ms < 25000" },
+  "25to28": { column: "bucket_25_28", predicate: "shot_ms >= 25000 AND shot_ms < 28000" },
+  "28to30": { column: "bucket_28_30", predicate: "shot_ms >= 28000 AND shot_ms <= 30000" },
+  over30: { column: "over30", predicate: "shot_ms > 30000" },
+};
+const CONSISTENT_COUNT_SQL = "COUNT(CASE WHEN shot_ms BETWEEN 24000 AND 27000 THEN 1 END) AS consistent";
+const SHOT_STATS_SQL = [
+  "COALESCE(SUM(shot_ms), 0) AS sum_ms",
+  ...Object.values(SHOT_BUCKETS).map(({ column, predicate }) => `COUNT(CASE WHEN ${predicate} THEN 1 END) AS ${column}`),
+  CONSISTENT_COUNT_SQL,
+].join(",\n              ");
 export const SHOT_LOG_PAGE_SIZE = 5;
 
 export function bangkokDate(ms = Date.now()) {
@@ -93,15 +106,16 @@ export async function getShotsForDate(env, options = {}) {
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const bounds = options.bounds || await getShotBounds(env, now);
   const bucket = normalizeBucket(options.bucket);
-  const bucketCondition = bucketSql(bucket);
+  const filter = SHOT_BUCKETS[bucket];
+  const bucketCondition = filter ? ` AND ${filter.predicate}` : "";
   const requestedPage = clampInt(options.page, 1, 10_000, 1);
   const selectedDate = isDateWithinBounds(options.date, bounds)
     ? options.date
     : bounds.maxDate;
   const selectedRange = dateRangeForBangkokDay(selectedDate);
 
-  const daySummary = await getDailyStatsForDate(env, selectedDate);
-  const total = bucketCount(daySummary, bucket);
+  const daySummary = await getDailyStatsForRange(env, selectedRange);
+  const total = numericCount(daySummary[filter?.column || "total"]);
   const pageCount = Math.max(1, Math.ceil(total / SHOT_LOG_PAGE_SIZE));
   const page = Math.min(requestedPage, pageCount);
   const offset = (page - 1) * SHOT_LOG_PAGE_SIZE;
@@ -114,8 +128,8 @@ export async function getShotsForDate(env, options = {}) {
   ).bind(selectedRange.start, selectedRange.end, SHOT_LOG_PAGE_SIZE, offset).all();
 
   const rows = rowsResult.results || [];
-  const dayTotal = numericCount(daySummary && daySummary.total);
-  const consistent = numericCount(daySummary && daySummary.consistent);
+  const dayTotal = numericCount(daySummary.total);
+  const consistent = numericCount(daySummary.consistent);
   return {
     data: rows,
     total,
@@ -136,46 +150,18 @@ export async function getShotsForDate(env, options = {}) {
 }
 
 function normalizeBucket(value) {
-  return ["under20", "20to25", "25to28", "28to30", "over30"].includes(value)
+  return typeof value === "string" && Object.hasOwn(SHOT_BUCKETS, value)
     ? value
     : "all";
 }
 
-function bucketSql(bucket) {
-  switch (bucket) {
-    case "under20": return " AND shot_ms < 20000";
-    case "20to25": return " AND shot_ms >= 20000 AND shot_ms < 25000";
-    case "25to28": return " AND shot_ms >= 25000 AND shot_ms < 28000";
-    case "28to30": return " AND shot_ms >= 28000 AND shot_ms <= 30000";
-    case "over30": return " AND shot_ms > 30000";
-    default: return "";
-  }
-}
-
-function bucketCount(summary, bucket) {
-  const key = {
-    under20: "under20",
-    "20to25": "bucket_20_25",
-    "25to28": "bucket_25_28",
-    "28to30": "bucket_28_30",
-    over30: "over30",
-  }[bucket];
-  return numericCount(summary && summary[key || "total"]);
-}
-
-async function getDailyStatsForDate(env, selectedDate) {
+async function getDailyStatsForRange(env, range) {
   const result = await env.DB.prepare(
-    `SELECT total,
-            sum_ms,
-            under20,
-            bucket_20_25,
-            bucket_25_28,
-            bucket_28_30,
-            over30,
-            consistent
-     FROM shot_daily_stats
-     WHERE shot_date = ?`
-  ).bind(selectedDate).first();
+    `SELECT COUNT(*) AS total,
+              ${SHOT_STATS_SQL}
+       FROM shots
+       WHERE created_at >= ? AND created_at < ?`
+  ).bind(range.start, range.end).first();
   return result || emptyDailyStats();
 }
 
@@ -262,27 +248,23 @@ export async function getShotAnalysis(env, options = {}) {
 }
 
 async function getDailyAnalysisAggregates(env, range, recent) {
+  // Truncate fractional milliseconds before SQLite's date conversion can round across midnight.
   const [dailyResult, recentSummary] = await Promise.all([
     env.DB.prepare(
-      `SELECT shot_date AS date,
-              total AS count,
-              sum_ms,
-              under20,
-              bucket_20_25,
-              bucket_25_28,
-              bucket_28_30,
-              over30,
-              consistent
-       FROM shot_daily_stats
-       WHERE shot_date >= ? AND shot_date <= ?
-       ORDER BY shot_date ASC`
-    ).bind(range.startDate, range.endDate).all(),
+      `SELECT date(CAST(created_at AS INTEGER) / 1000, 'unixepoch', '+7 hours') AS date,
+              COUNT(*) AS count,
+              ${SHOT_STATS_SQL}
+       FROM shots
+       WHERE created_at >= ? AND created_at < ?
+       GROUP BY date
+       ORDER BY date ASC`
+    ).bind(range.start, range.end).all(),
     env.DB.prepare(
-      `SELECT COALESCE(SUM(total), 0) AS total,
-              COALESCE(SUM(consistent), 0) AS consistent
-       FROM shot_daily_stats
-       WHERE shot_date >= ? AND shot_date <= ?`
-    ).bind(recent.minDate, recent.maxDate).first(),
+      `SELECT COUNT(*) AS total,
+              ${CONSISTENT_COUNT_SQL}
+       FROM shots
+       WHERE created_at >= ? AND created_at < ?`
+    ).bind(recent.start, recent.end).first(),
   ]);
   const daily = dailyResult.results || [];
   return {

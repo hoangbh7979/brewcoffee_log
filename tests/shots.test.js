@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 
 import {
   bangkokDate,
@@ -10,10 +12,12 @@ import {
   getShotsForDate,
   historyWindow,
   isDateWithinHistory,
+  listShots,
   resolveAnalysisRange,
 } from "../src/shots.js";
 
 const NOW = Date.parse("2026-08-05T03:00:00Z");
+const SCHEMA_SQL = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 
 test("Bangkok date helpers use the configured UTC+7 boundary", () => {
   assert.equal(bangkokDate(NOW), "2026-08-05");
@@ -51,121 +55,149 @@ test("analysis range defaults to the current day and can expand to all D1", () =
   assert.equal(reversed.endDate, "2026-07-20");
 });
 
-test("analysis opens the current Bangkok day even when its latest D1 record is older", async () => {
+test("analysis opens the current Bangkok day even when its latest D1 record is older", async (t) => {
   const now = Date.parse("2026-10-10T03:00:00Z");
-  const env = mockEnv((sql) => {
-    if (sql.includes("ORDER BY created_at ASC")) return { created_at: Date.parse("2026-01-09T17:00:00Z") };
-    if (sql.includes("ORDER BY created_at DESC")) return { created_at: Date.parse("2026-08-05T16:59:00Z") };
-    if (sql.includes("FROM shot_daily_stats") && sql.includes("ORDER BY shot_date")) return { results: [] };
-    if (sql.includes("SUM(consistent)")) return { total: 0, consistent: 0 };
-    throw new Error(`Unexpected query: ${sql}`);
-  });
+  const { env, insert } = shotsDb(t);
+  insert("oldest", Date.parse("2026-01-09T17:00:00Z"), 24_000);
+  insert("latest", Date.parse("2026-08-05T16:59:00Z"), 25_100);
 
-  const result = await getShotAnalysis(env, { now });
+  const result = await getShotAnalysis(env, { now, includePoints: true });
   assert.deepEqual(result.range, { start_date: "2026-10-10", end_date: "2026-10-10" });
   assert.deepEqual(result.window, { min_date: "2026-01-10", max_date: "2026-10-10" });
+  assert.equal(result.total, 0);
+  assert.equal(result.average_ms, 0);
+  assert.deepEqual(result.daily, []);
+  assert.deepEqual(result.recent_30d, { total: 0, consistent: 0 });
+  assert.deepEqual(result.shot_points, []);
 });
 
-test("getShotsForDate limits results to 5 rows and returns pagination metadata", async () => {
-  const queryLog = [];
-  const rows = Array.from({ length: 5 }, (_, index) => ({
-    id: String(index + 1),
-    created_at: Date.parse("2026-07-01T01:00:00Z") + index * 1000,
-    shot_ms: 21_000 + index * 100,
-  }));
-  const env = mockEnv((sql, bindings, method) => {
-    queryLog.push({ sql, bindings, method });
-    if (sql.includes("ORDER BY created_at ASC")) return { created_at: Date.parse("2026-06-30T17:00:00Z") };
-    if (sql.includes("ORDER BY created_at DESC") && sql.includes("LIMIT 1")) return { created_at: Date.parse("2026-08-05T16:59:00Z") };
-    if (sql.includes("FROM shot_daily_stats")) {
-      return {
-        total: 31,
-        consistent: 12,
-        under20: 2,
-        bucket_20_25: 25,
-        bucket_25_28: 2,
-        bucket_28_30: 1,
-        over30: 1,
-      };
-    }
-    if (sql.includes("SELECT id, created_at")) return { results: rows };
-    throw new Error(`Unexpected query: ${sql}`);
-  });
+test("daily pagination counts the selected bucket but summarizes the whole Bangkok day", async (t) => {
+  const { env, insert } = shotsDb(t);
+  const date = "2026-07-01";
+  const { start } = dateRangeForBangkokDay(date);
+  insert("older-b", start + 10, 20_000, 1);
+  insert("older-a", start + 20, 22_000, 2);
+  insert("mid", start + 999, 23_000, 4);
+  insert("counter-low", start + 1_000, 23_999, 9);
+  insert("a", start + 1_000, 24_000, 10);
+  insert("b", start + 1_000, 24_001, 10);
+  insert("latest", start + 2_000, 20_050, 1);
+  insert("under", start, 19_999);
+  insert("only-27", start, 27_000);
+  insert("only-28", start, 28_000);
+  insert("over", start, 30_001);
+  insert("different-day", NOW, 20_125, 3, 23_500);
 
-  const result = await getShotsForDate(env, {
-    date: "2026-07-01",
-    bucket: "20to25",
-    page: 2,
-    now: NOW,
-  });
+  const options = { date, bucket: "20to25", now: NOW };
+  const result = await getShotsForDate(env, options);
+  const last = await getShotsForDate(env, { ...options, page: 9 });
 
-  assert.deepEqual(result.data, rows);
-  assert.equal(result.total, 25);
-  assert.deepEqual(result.pagination, { page: 2, page_size: 5, page_count: 5 });
-  assert.equal(result.day_summary.total, 31);
-  assert.equal(result.day_summary.consistency_percent, 39);
+  assert.deepEqual(result.data.map((row) => row.id), ["latest", "b", "a", "counter-low", "mid"]);
+  assert.deepEqual(last.data.map((row) => row.id), ["older-a", "older-b"]);
+  assert.equal(result.total, 7);
+  assert.equal(result.selected_date, date);
+  assert.equal(result.bucket, "20to25");
+  assert.deepEqual(result.pagination, { page: 1, page_size: 5, page_count: 2 });
+  assert.deepEqual(last.pagination, { page: 2, page_size: 5, page_count: 2 });
+  assert.deepEqual(result.day_summary, { total: 11, consistent: 3, consistency_percent: 27 });
   assert.deepEqual(result.window, { min_date: "2026-07-01", max_date: "2026-08-05" });
-  const rowQuery = queryLog.find((entry) => entry.sql.includes("SELECT id, created_at"));
-  const summaryQuery = queryLog.find((entry) => entry.sql.includes("FROM shot_daily_stats"));
-  assert.match(rowQuery.sql, /shot_ms >= 20000 AND shot_ms < 25000/);
-  assert.match(rowQuery.sql, /LIMIT \? OFFSET \?/);
-  assert.deepEqual(rowQuery.bindings.slice(-2), [5, 5]);
-  assert.deepEqual(summaryQuery.bindings, ["2026-07-01"]);
+  assert.deepEqual(await listShots(env, 1), [{
+    id: "different-day", created_at: NOW, shot_ms: 20_125, brew_counter: 3, avg_ms: 23_500,
+  }]);
 });
 
-test("daily shot log surfaces a missing aggregate migration", async () => {
-  const queries = [];
-  const env = mockEnv((sql) => {
-    queries.push(sql);
-    throw new Error("D1_ERROR: no such table: shot_daily_stats");
-  });
+test("daily log and analysis agree at every shot bucket and Bangkok midnight boundary", async (t) => {
+  const { env, insert } = shotsDb(t);
+  const date = "2026-08-05";
+  const { start, end } = dateRangeForBangkokDay(date);
+  insert("before-midnight", start - 1, 25_000);
+  insert("under-20", start, 19_999.5);
+  insert("at-20", start + 1, 20_000);
+  insert("at-24", start + 2, 24_000);
+  insert("under-25", start + 3, 24_999.5);
+  insert("at-25", start + 4, 25_000);
+  insert("at-27", start + 5, 27_000);
+  insert("over-27", start + 6, 27_000.5);
+  insert("under-28", start + 7, 27_999.5);
+  insert("at-28", start + 8, 28_000);
+  insert("at-30", start + 9, 30_000);
+  // Fractional epoch seconds are accepted by ingest; do not round into the next Bangkok day.
+  insert("over-30", end - 0.25, 30_000.5);
+  insert("after-midnight", end, 25_000);
 
-  await assert.rejects(
-    getShotsForDate(env, {
-      date: "2026-08-05",
-      now: NOW,
-      bounds: { minDate: "2026-01-10", maxDate: "2026-08-05" },
-    }),
-    /no such table: shot_daily_stats/
-  );
-  assert.equal(queries.length, 1);
-  assert.match(queries[0], /FROM shot_daily_stats/);
+  const expectedBuckets = {
+    under20: ["under-20"],
+    "20to25": ["under-25", "at-24", "at-20"],
+    "25to28": ["under-28", "over-27", "at-27", "at-25"],
+    "28to30": ["at-30", "at-28"],
+    over30: ["over-30"],
+  };
+  for (const [bucket, ids] of Object.entries(expectedBuckets)) {
+    const log = await getShotsForDate(env, { date, bucket, now: NOW });
+    assert.deepEqual(log.data.map((row) => row.id), ids);
+    assert.equal(log.total, ids.length);
+    assert.deepEqual(log.day_summary, { total: 11, consistent: 4, consistency_percent: 36 });
+  }
+
+  const analysis = await getShotAnalysis(env, { now: NOW });
+  assert.equal(analysis.total, 11);
+  assert.equal(analysis.sum_ms, 283_999.5);
+  assert.equal(analysis.average_ms, 283_999.5 / 11);
+  assert.equal(analysis.consistency_percent, 36);
+  assert.deepEqual(analysis.buckets, { under20: 1, "20to25": 3, "25to28": 4, "28to30": 2, over30: 1 });
+  assert.deepEqual(analysis.daily, [{
+    date, count: 11, sum_ms: 283_999.5, consistent: 4,
+    average_ms: 283_999.5 / 11, consistency_percent: 36,
+  }]);
+  assert.equal(Object.hasOwn(analysis, "shot_points"), false);
 });
 
-test("getShotAnalysis aggregates all D1 history while keeping 30-day consistency", async () => {
-  const env = mockEnv((sql) => {
-    if (sql.includes("ORDER BY created_at ASC") && sql.includes("LIMIT 1")) return { created_at: Date.parse("2026-01-09T17:00:00Z") };
-    if (sql.includes("ORDER BY created_at DESC")) return { created_at: Date.parse("2026-08-05T16:59:00Z") };
-    if (sql.includes("FROM shot_daily_stats") && sql.includes("ORDER BY shot_date")) {
-      return { results: [
-        { date: "2026-01-10", count: 10, sum_ms: 250_000, under20: 1, bucket_20_25: 2, bucket_25_28: 4, bucket_28_30: 2, over30: 1, consistent: 4 },
-        { date: "2026-08-05", count: 90, sum_ms: 2_300_000, under20: 9, bucket_20_25: 18, bucket_25_28: 36, bucket_28_30: 18, over30: 9, consistent: 31 },
-      ] };
-    }
-    if (sql.includes("SELECT id, created_at, shot_ms")) {
-      return { results: [{ id: "shot-1", created_at: Date.parse("2026-01-10T03:00:00Z"), shot_ms: 25_000 }] };
-    }
-    if (sql.includes("SUM(consistent)")) return { total: 20, consistent: 10 };
-    throw new Error(`Unexpected query: ${sql}`);
-  });
+test("all-history analysis keeps the last 30 Bangkok dates independent of selection", async (t) => {
+  const { env, insert } = shotsDb(t);
+  const oldest = Date.parse("2026-01-09T17:00:00Z");
+  const { start: recentStart, end: recentEnd } = historyWindow(NOW);
+  insert("oldest", oldest, 24_000);
+  insert("before-recent", recentStart - 1, 30_001);
+  insert("recent-b", recentStart, 20_000, 10);
+  insert("recent-a", recentStart, 27_000, 3);
+  insert("recent-end", recentEnd - 1, 25_000);
+  insert("after-recent", recentEnd, 24_000);
 
-  const result = await getShotAnalysis(env, { now: NOW, allHistory: true, includePoints: true });
-  assert.deepEqual(result.range, { start_date: "2026-01-10", end_date: "2026-08-05" });
-  assert.equal(result.total, 100);
-  assert.equal(result.consistency_percent, 35);
-  assert.equal(result.consistency_30d_percent, 50);
-  assert.equal(result.daily[0].consistency_percent, 40);
-  assert.equal(result.average_ms, 25_500);
-  assert.deepEqual(result.shot_points, [{ id: "shot-1", created_at: Date.parse("2026-01-10T03:00:00Z"), shot_ms: 25_000 }]);
+  const all = await getShotAnalysis(env, { now: NOW, allHistory: true, includePoints: true });
+  const custom = await getShotAnalysis(env, { now: NOW, start: "2026-01-10", end: "2026-01-10" });
+
+  assert.deepEqual(all.range, { start_date: "2026-01-10", end_date: "2026-08-05" });
+  assert.equal(all.total, 5);
+  assert.equal(all.consistent, 3);
+  assert.equal(all.consistency_percent, 60);
+  assert.equal(all.average_ms, 126_001 / 5);
+  assert.deepEqual(all.daily.map(({ date, count, sum_ms, consistent }) => [date, count, sum_ms, consistent]), [
+    ["2026-01-10", 1, 24_000, 1],
+    ["2026-07-06", 1, 30_001, 0],
+    ["2026-07-07", 2, 47_000, 1],
+    ["2026-08-05", 1, 25_000, 1],
+  ]);
+  assert.deepEqual(all.shot_points, [
+    { id: "oldest", created_at: oldest, shot_ms: 24_000 },
+    { id: "before-recent", created_at: recentStart - 1, shot_ms: 30_001 },
+    { id: "recent-a", created_at: recentStart, shot_ms: 27_000 },
+    { id: "recent-b", created_at: recentStart, shot_ms: 20_000 },
+    { id: "recent-end", created_at: recentEnd - 1, shot_ms: 25_000 },
+  ]);
+  assert.equal(custom.total, 1);
+  for (const result of [all, custom]) {
+    assert.deepEqual(result.recent_30d, { total: 3, consistent: 2 });
+    assert.equal(result.consistency_30d_percent, 67);
+  }
 });
 
-test("shot bounds use two index-friendly ordered lookups", async () => {
-  const queries = [];
-  const env = mockEnv((sql) => {
-    queries.push(sql);
-    if (sql.includes("ASC")) return { created_at: Date.parse("2026-01-09T17:00:00Z") };
-    return { created_at: Date.parse("2026-08-05T16:59:00Z") };
-  });
+test("shot bounds use two index-friendly ordered lookups", async (t) => {
+  const { env, insert, queries } = shotsDb(t);
+  const fallback = await getShotBounds(env, NOW);
+  assert.deepEqual(fallback, { minDate: "2026-08-05", maxDate: "2026-08-05" });
+  insert("oldest", Date.parse("2026-01-09T17:00:00Z"), 25_000);
+  insert("latest", Date.parse("2026-08-05T16:59:00Z"), 25_000);
+  queries.length = 0;
 
   const bounds = await getShotBounds(env, NOW);
 
@@ -175,59 +207,31 @@ test("shot bounds use two index-friendly ordered lookups", async () => {
   assert.ok(queries.every((sql) => !sql.includes("MIN(") && !sql.includes("MAX(")));
 });
 
-test("analysis calculates exact averages and buckets from daily aggregates", async () => {
-  const bounds = { minDate: "2026-08-04", maxDate: "2026-08-05" };
-  const dailyRows = [
-    { date: "2026-08-04", count: 2, sum_ms: 49_000, under20: 0, bucket_20_25: 1, bucket_25_28: 1, bucket_28_30: 0, over30: 0, consistent: 1 },
-    { date: "2026-08-05", count: 3, sum_ms: 80_000, under20: 1, bucket_20_25: 0, bucket_25_28: 1, bucket_28_30: 0, over30: 1, consistent: 1 },
-  ];
-  const aggregateEnv = mockEnv((sql) => {
-    if (sql.includes("ORDER BY shot_date")) return { results: dailyRows };
-    if (sql.includes("SUM(consistent)")) return { total: 5, consistent: 2 };
-    throw new Error(`Unexpected aggregate query: ${sql}`);
-  });
-  const options = { now: NOW, allHistory: true, bounds };
-
-  const aggregate = await getShotAnalysis(aggregateEnv, options);
-
-  assert.equal(aggregate.average_ms, 25_800);
-  assert.deepEqual(aggregate.buckets, { under20: 1, "20to25": 1, "25to28": 2, "28to30": 0, over30: 1 });
-});
-
-test("analysis surfaces a missing aggregate migration", async () => {
+function shotsDb(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(SCHEMA_SQL);
+  const insertShot = db.prepare(`
+    INSERT INTO shots (id, created_at, shot_ms, brew_counter, avg_ms) VALUES (?, ?, ?, ?, ?)
+  `);
   const queries = [];
-  const env = mockEnv((sql) => {
-    queries.push(sql);
-    throw new Error("D1_ERROR: no such table: shot_daily_stats");
-  });
-
-  await assert.rejects(
-    getShotAnalysis(env, {
-      now: NOW,
-      bounds: { minDate: "2026-08-04", maxDate: "2026-08-05" },
-    }),
-    /no such table: shot_daily_stats/
-  );
-  assert.ok(queries.length > 0);
-  assert.ok(queries.every((sql) => sql.includes("FROM shot_daily_stats")));
-});
-
-function mockEnv(handler) {
-  return {
-    DB: {
-      prepare(sql) {
-        const statement = {
-          bind(...bindings) {
-            return {
-              first: async () => handler(sql, bindings, "first"),
-              all: async () => handler(sql, bindings, "all"),
-            };
-          },
-          first: async () => handler(sql, [], "first"),
-          all: async () => handler(sql, [], "all"),
-        };
-        return statement;
-      },
+  const prepare = (sql, bindings = []) => ({
+    bind: (...values) => prepare(sql, values),
+    async first() {
+      queries.push(sql);
+      const row = db.prepare(sql).get(...bindings);
+      return row ? { ...row } : null;
     },
+    async all() {
+      queries.push(sql);
+      return { results: db.prepare(sql).all(...bindings).map((row) => ({ ...row })) };
+    },
+  });
+  return {
+    env: { DB: { prepare } },
+    queries,
+    insert: (id, createdAt, shotMs, brewCounter = null, avgMs = null) => (
+      insertShot.run(id, createdAt, shotMs, brewCounter, avgMs)
+    ),
   };
 }

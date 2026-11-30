@@ -10,13 +10,13 @@ directory = "./images"
 binding = "DB"
 database_name = "shotlog"
 database_id = "1a90d333-1225-47b4-9ec0-bba6070bf6fb"
-migrations_dir = "migrations"
 
 [durable_objects]
 bindings = [
   { name = "SHOT_HUB", class_name = "ShotHub" }
 ]
 
+# Durable Object schema history, separate from D1.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ShotHub"]

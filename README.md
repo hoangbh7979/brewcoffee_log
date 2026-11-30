@@ -12,14 +12,23 @@ A dashboard for tracking espresso extraction times from a Casadio Undici machine
 - Shows daily consistency and 30-day consistency using the 24–27 second target range.
 - Switches between a daily-average chart and a per-shot scatter chart with a fixed 0–40 second Y-axis and a 00:00–23:30 X-axis.
 
+## D1 storage
+
+`shots` is the only application table. The dashboard computes Bangkok-day statistics from its indexed `created_at` ranges. Full-history analysis reads the underlying shots rather than a precomputed daily table.
+
+`schema.sql` mirrors the production `shots` table and index for fresh local databases. The legacy daily-stats table, trigger, and compatibility view have been removed from production. Wrangler's existing D1 migration metadata and the Durable Object migration are retained.
+
+The existing ESP32 continues to send JSON to `/api/ws-ingest` with the `x-api-key` header. The payload is unchanged: `shot_ms`, `brew_counter`, `avg_ms`, and optional `epoch` in seconds. No firmware update is needed for this schema migration.
+
 ## Run locally
 
 ```bash
 npm ci
-npm run db:migrate:local
-npx wrangler secret put API_KEY
-npm run dev
+npm run db:init:local
+npm run dev -- --var API_KEY:local-test-key
 ```
+
+Use a test-only API key with the local Worker. To leave an older local database intact, pass the same new `--persist-to` path to both commands after `--` (for example, `.wrangler/shotlog-single-table`). The bootstrap does not upgrade or delete existing local data.
 
 ## Test
 
@@ -29,9 +38,12 @@ npm run ci
 
 ## Deploy
 
+Run the local tests before deploying. Production already uses the new schema, so redeploying this Worker does not require running SQL or changing the existing `API_KEY` secret.
+
 ```bash
-npm run db:migrate:remote
-npx wrangler deploy
+npx wrangler deploy --keep-vars
 ```
 
-Use `x-api-key` for `/api/ingest`. The `key` query parameter remains available for compatibility with the current firmware, but should be removed after the firmware has migrated to the header.
+After deploying, check `/api/health`, the shot log (`/`), the analysis page (`/?view=daily`), and the corresponding `/api/shots` and `/api/analysis` responses for a date with known data. Verify that a real ESP32 shot appears on the dashboard and remains visible after a refresh. A rollback to a Worker that still reads the retired stats object requires recreating its compatibility view first. Do not restore the whole database just to recover the view, since that could undo newer shot inserts.
+
+The HTTP fallback `POST /api/ingest` also accepts `x-api-key`. The legacy `key` query parameter remains supported, but use the header for new clients.
