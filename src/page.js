@@ -1,5 +1,5 @@
 const TARGET_MS = 25_000;
-const ASSET_VERSION = "data-planet2";
+const ASSET_VERSION = "lazy-analysis1";
 
 export function renderHomePage(model = {}) {
   const shots = model.shots || null;
@@ -9,14 +9,24 @@ export function renderHomePage(model = {}) {
   const selectedBucket = shots && shots.bucket ? shots.bucket : "all";
   const shotTotal = shots ? Number(shots.total) || 0 : 0;
   const daySummary = shots && shots.day_summary ? shots.day_summary : { total: 0, consistency_percent: 0 };
-  const analysisWindow = analysis && analysis.window ? analysis.window : { min_date: "", max_date: "" };
-  const analysisRange = analysis && analysis.range ? analysis.range : { start_date: "", end_date: "" };
+  const analysisToday = model.analysisToday || selectedDate;
+  const analysisWindow = analysis?.window || { min_date: shots?.window?.min_date || analysisToday, max_date: analysisToday };
+  const analysisRange = analysis?.range || { start_date: analysisToday, end_date: analysisToday };
   const scriptNonce = escapeHtml(model.nonce || "");
   const latestShot = shots && shots.data && shots.data[0] ? formatShot(shots.data[0].shot_ms) : "--.--s";
-  const analysisTotal = analysis ? Number(analysis.total) || 0 : 0;
+  const analysisTotal = analysis ? Number(analysis.total) || 0 : "—";
   const analysisAverage = analysis ? formatShot(analysis.average_ms) : "—";
-  const consistency30d = analysis ? Number(analysis.consistency_30d_percent) || 0 : 0;
-  const chartMode = model.view === "daily" ? "daily" : "shots";
+  const consistency30d = analysis ? `${Number(analysis.consistency_30d_percent) || 0}%` : "—";
+  const requestedMode = model.view === "daily" ? "daily" : "shots";
+  const chartMode = analysis?.chart_mode || requestedMode;
+  const analysisAllHistory = Boolean(model.analysisAllHistory);
+  const selectedPage = shots?.pagination?.page;
+  const analysisOpenHref = analysisHref(selectedDate, selectedBucket, selectedPage, {
+    view: requestedMode, range: analysis?.range, allHistory: analysisAllHistory,
+  });
+  const sectionHref = (section) => analysis
+    ? dashboardHref(dashboardParams(selectedDate, selectedBucket, selectedPage), section)
+    : `#${section}`;
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -36,14 +46,14 @@ export function renderHomePage(model = {}) {
   <div class="ambient ambient-two" aria-hidden="true"></div>
   <header class="site-header" id="top">
     <div class="header-layout">
-      <a class="header-brand" href="#overview" aria-label="UT-TAM Brew Coffee home">
+      <a class="header-brand" href="${escapeHtml(sectionHref("overview"))}" aria-label="UT-TAM Brew Coffee home" data-dashboard-section="overview">
         <img src="/ut_tam_logo_dark.png" width="152" height="100" alt="UT-TAM Brew Coffee">
       </a>
       <nav class="nav-shell" aria-label="Primary navigation">
         <div class="nav-links">
-          <a href="#overview" data-nav="overview">Overview</a>
-          <a href="#shot-log" data-nav="shot-log">Shot Log</a>
-          <a href="#analysis" data-nav="analysis">Analysis</a>
+          <a href="${escapeHtml(sectionHref("overview"))}" data-nav="overview" data-dashboard-section="overview">Overview</a>
+          <a href="${escapeHtml(sectionHref("shot-log"))}" data-nav="shot-log" data-dashboard-section="shot-log">Shot Log</a>
+          <a href="${escapeHtml(analysisOpenHref)}" data-nav="analysis" data-analysis-open>Analysis</a>
         </div>
       </nav>
       <div class="live-pill" id="livePill" data-state="booting" aria-live="polite">
@@ -60,8 +70,8 @@ export function renderHomePage(model = {}) {
         <h1>Every shot tells<br><em>a story.</em></h1>
         <p>Track every extraction, understand your rhythm, and make each cup more consistent than the last.</p>
         <div class="hero-actions">
-          <a class="button button-light" href="#shot-log">View today’s log <span>→</span></a>
-          <a class="button button-ghost" href="#analysis">Open analysis <span>↗</span></a>
+          <a class="button button-light" href="${escapeHtml(sectionHref("shot-log"))}" data-dashboard-section="shot-log">View today’s log <span>→</span></a>
+          <a class="button button-ghost" href="${escapeHtml(analysisOpenHref)}" data-analysis-open>Open analysis <span>↗</span></a>
         </div>
       </div>
 
@@ -79,7 +89,7 @@ export function renderHomePage(model = {}) {
         </div>
         <div class="floating-card floating-bottom">
           <span>30-day consistency</span>
-          <strong id="heroConsistency">${consistency30d}%</strong>
+          <strong id="heroConsistency">${consistency30d}</strong>
         </div>
       </div>
 
@@ -100,7 +110,7 @@ export function renderHomePage(model = {}) {
         </div>
         ${renderDateControls(selectedDate, shots && shots.window, selectedBucket)}
       </div>
-      <script nonce="${scriptNonce}">(()=>{const f=document.getElementById("dateForm"),i=document.getElementById("dateInput");if(f&&i)i.addEventListener("change",()=>f.requestSubmit?f.requestSubmit():f.submit());})();</script>
+      <script nonce="${scriptNonce}">(()=>{const f=document.getElementById("shotDateForm"),i=document.getElementById("dateInput");if(f&&i)i.addEventListener("change",()=>f.requestSubmit?f.requestSubmit():f.submit());})();</script>
 
       <div class="panel table-panel reveal">
         <div class="table-toolbar">
@@ -137,11 +147,12 @@ export function renderHomePage(model = {}) {
           <h2>Extraction analysis</h2>
           <p>Explore daily averages across any date range stored in D1.</p>
         </div>
-        ${renderAnalysisControls(analysisRange, analysisWindow, selectedDate, selectedBucket, chartMode, shots && shots.pagination && shots.pagination.page)}
+        ${renderAnalysisControls(analysisRange, analysisWindow, selectedDate, selectedBucket, requestedMode, selectedPage, analysisAllHistory)}
       </div>
       <script nonce="${scriptNonce}">(()=>{const f=document.getElementById("analysisDateForm");if(f)f.querySelectorAll('input[type="date"]').forEach(i=>i.addEventListener("change",()=>f.requestSubmit?f.requestSubmit():f.submit()));})();</script>
 
-      <p class="analysis-period" id="analysisPeriod">${renderAnalysisPeriod(analysis)}</p>
+      <p class="analysis-status" id="analysisStatus" role="status">${renderAnalysisStatus(analysis)}</p>
+      <p class="analysis-period" id="analysisPeriod">${analysis ? renderAnalysisPeriod(analysis) : ""}</p>
 
       <div class="analysis-grid">
         <div class="panel mix-panel reveal">
@@ -149,19 +160,19 @@ export function renderHomePage(model = {}) {
             <div><span>Bucket mix</span><strong>Share by extraction time</strong></div>
             <span class="panel-symbol">◔</span>
           </div>
-          <div class="bucket-mix" id="bucketMix">${renderBucketMix(analysis)}</div>
+          <div class="bucket-mix" id="bucketMix">${analysis ? renderBucketMix(analysis) : ""}</div>
         </div>
 
         <div class="panel trend-panel reveal">
           <div class="panel-title">
             <div><span>Daily rhythm</span><strong>Average extraction time</strong></div>
             <div class="chart-tools">
-              ${renderChartModeControls(chartMode, selectedDate, selectedBucket, analysisRange, shots && shots.pagination && shots.pagination.page)}
+              ${renderChartModeControls(chartMode, selectedDate, selectedBucket, analysisRange, selectedPage, analysisAllHistory)}
               <span class="target-legend"><i></i> 25s target</span>
             </div>
           </div>
           <div class="chart-shell" id="chartShell">
-            <div class="trend-chart" id="trendChart" role="img" aria-label="Daily average extraction time chart">${renderTrendChart(analysis, chartMode)}</div>
+            <div class="trend-chart" id="trendChart" role="img" aria-label="${chartMode === "shots" ? "Individual extraction time chart" : "Daily average extraction time chart"}">${analysis ? renderTrendChart(analysis, chartMode) : '<p class="chart-empty">Open Analysis to see the chart.</p>'}</div>
           </div>
           <p class="chart-scroll-hint" aria-hidden="true"><span>←</span> Swipe horizontally to explore the chart <span>→</span></p>
         </div>
@@ -170,9 +181,9 @@ export function renderHomePage(model = {}) {
   </main>
 
   <footer>
-    <a class="brand footer-brand" href="#top"><span class="brand-symbol">◒</span><span>BrewLedger</span></a>
+    <a class="brand footer-brand" href="${escapeHtml(sectionHref("top"))}" data-dashboard-section="top"><span class="brand-symbol">◒</span><span>BrewLedger</span></a>
     <p>Casadio Undici · Live on Cloudflare</p>
-    <a href="#top">Back to top ↑</a>
+    <a href="${escapeHtml(sectionHref("top"))}" data-dashboard-section="top">Back to top ↑</a>
   </footer>
 
   <dialog class="shot-dialog" id="shotDialog" aria-labelledby="dialogTitle">
@@ -191,7 +202,7 @@ export function renderHomePage(model = {}) {
   <template id="initialState">${escapeHtml(JSON.stringify({ shots, analysis }))}</template>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script nonce="${scriptNonce}">(()=>{const fail=(kind,detail)=>{const pill=document.getElementById("livePill"),label=document.getElementById("liveStatus");if(!pill||!label)return;const text=String(detail||kind).slice(0,96);pill.dataset.state="error";pill.dataset.event=kind;label.textContent="Client error · "+text;pill.title="Realtime bootstrap: "+text;};window.addEventListener("error",event=>fail("error",event.message||(event.error&&event.error.message)));window.addEventListener("unhandledrejection",event=>fail("rejection",event.reason&&(event.reason.message||event.reason)));})();</script>
-  <script type="module" src="/assets/app.js"></script>
+  <script type="module" src="/assets/app.js?v=${ASSET_VERSION}"></script>
 </body>
 </html>`;
 
@@ -278,32 +289,25 @@ function renderDateControls(selectedDate, dateWindow, bucket) {
   const previousDisabled = !previous || previous < window.min_date;
   const nextDisabled = !next || next > window.max_date;
   const dateHref = (date) => `/?${encodeURIComponent("date")}=${encodeURIComponent(date)}&${encodeURIComponent("bucket")}=${encodeURIComponent(bucket)}#shot-log`;
-  const link = (date, label, disabled) => disabled
-    ? `<span class="icon-button disabled" aria-disabled="true">${label}</span>`
-    : `<a class="icon-button" href="${escapeHtml(dateHref(date))}" aria-label="${label === "‹" ? "Previous day" : "Next day"}">${label}</a>`;
-  return `<form class="date-controls" id="dateForm" method="get" action="/">
-    ${link(previous, "‹", previousDisabled)}
+  const link = (date, step, label, disabled) => `<a class="icon-button${disabled ? " disabled" : ""}" data-shot-date="${disabled ? "" : escapeHtml(date)}" data-date-step="${step}" aria-label="${step < 0 ? "Previous day" : "Next day"}"${disabled ? ' aria-disabled="true" tabindex="-1"' : ` href="${escapeHtml(dateHref(date))}"`}>${label}</a>`;
+  return `<form class="date-controls" id="shotDateForm" method="get" action="/#shot-log">
+    ${link(previous, -1, "‹", previousDisabled)}
     <label class="date-picker">
       <span aria-hidden="true">◷</span>
       <input id="dateInput" name="date" type="date" aria-label="Select shot date" value="${escapeHtml(selectedDate)}" min="${escapeHtml(window.min_date || "")}" max="${escapeHtml(window.max_date || "")}" required>
     </label>
     <input type="hidden" name="bucket" value="${escapeHtml(bucket)}">
     <button class="icon-button date-submit" type="submit" aria-label="Apply selected date">↵</button>
-    ${link(next, "›", nextDisabled)}
+    ${link(next, 1, "›", nextDisabled)}
   </form>`;
 }
 
-function renderAnalysisControls(range, dateWindow, selectedDate, bucket, chartMode = "shots", selectedPage = 1) {
+function renderAnalysisControls(range, dateWindow, selectedDate, bucket, chartMode, selectedPage, allHistory) {
   const safeRange = range || { start_date: "", end_date: "" };
   const safeWindow = dateWindow || { min_date: "", max_date: "" };
-  const resetParams = new URLSearchParams();
-  if (selectedDate) resetParams.set("date", selectedDate);
-  if (bucket && bucket !== "all") resetParams.set("bucket", bucket);
-  if (Number(selectedPage) > 1) resetParams.set("page", String(selectedPage));
-  resetParams.set("analysis_all", "1");
-  if (chartMode === "daily") resetParams.set("view", "daily");
-  const resetHref = "/" + (resetParams.toString() ? "?" + resetParams.toString() : "") + "#analysis";
+  const resetHref = analysisHref(selectedDate, bucket, selectedPage, { view: chartMode, allHistory: true });
   return `<form class="analysis-date-controls" id="analysisDateForm" method="get" action="/#analysis">
+    <input type="hidden" name="analysis" value="1">
     <input type="hidden" name="date" value="${escapeHtml(selectedDate)}">
     <input type="hidden" name="bucket" value="${escapeHtml(bucket || "all")}">
     <input type="hidden" name="page" value="${escapeHtml(Number(selectedPage) > 1 ? String(selectedPage) : "")}">
@@ -312,24 +316,46 @@ function renderAnalysisControls(range, dateWindow, selectedDate, bucket, chartMo
     <span class="range-arrow" aria-hidden="true">→</span>
     <label><span>To</span><input id="analysisEnd" name="analysis_end" type="date" value="${escapeHtml(safeRange.end_date)}" min="${escapeHtml(safeWindow.min_date)}" max="${escapeHtml(safeWindow.max_date)}" required></label>
     <button class="icon-button date-submit" type="submit" aria-label="Apply analysis date range" title="Apply analysis date range">↵</button>
-    <a class="icon-button" id="analysisAll" href="${escapeHtml(resetHref)}" aria-label="Show all history" title="Show all history">↺</a>
+    <a class="icon-button${allHistory ? " active" : ""}" id="analysisAll" href="${escapeHtml(resetHref)}" aria-label="Show all history" title="Show all history">↺</a>
   </form>`;
 }
 
-function renderChartModeControls(chartMode, selectedDate, bucket, range, selectedPage = 1) {
-  const safeRange = range || { start_date: "", end_date: "" };
-  const hrefFor = (view) => {
-    const params = new URLSearchParams();
-    if (selectedDate) params.set("date", selectedDate);
-    if (bucket && bucket !== "all") params.set("bucket", bucket);
-    if (Number(selectedPage) > 1) params.set("page", String(selectedPage));
-    if (safeRange.start_date) params.set("analysis_start", safeRange.start_date);
-    if (safeRange.end_date) params.set("analysis_end", safeRange.end_date);
-    if (view === "daily") params.set("view", "daily");
-    return `/${params.toString() ? `?${params.toString()}` : ""}#analysis`;
-  };
-  const option = (view, label) => `<a class="chart-mode-link${chartMode === view ? " active" : ""}" href="${escapeHtml(hrefFor(view))}"${chartMode === view ? ' aria-current="page"' : ""}><i aria-hidden="true"></i><span>${label}</span></a>`;
+function renderChartModeControls(chartMode, selectedDate, bucket, range, selectedPage, allHistory) {
+  const option = (view, label) => `<a class="chart-mode-link${chartMode === view ? " active" : ""}" data-chart-mode="${view}" href="${escapeHtml(analysisHref(selectedDate, bucket, selectedPage, { view, range, allHistory }))}"${chartMode === view ? ' aria-current="page"' : ""}><i aria-hidden="true"></i><span>${label}</span></a>`;
   return `<div class="chart-mode" aria-label="Chart view">${option("shots", "By shot")}${option("daily", "By day")}</div>`;
+}
+
+function analysisHref(date, bucket, page, { view, range, allHistory }) {
+  const params = dashboardParams(date, bucket, page);
+  params.set("analysis", "1");
+  if (allHistory) params.set("analysis_all", "1");
+  else {
+    if (range?.start_date) params.set("analysis_start", range.start_date);
+    if (range?.end_date) params.set("analysis_end", range.end_date);
+  }
+  if (view === "daily") params.set("view", "daily");
+  return dashboardHref(params, "analysis");
+}
+
+function dashboardParams(date, bucket, page) {
+  const params = new URLSearchParams();
+  if (date) params.set("date", date);
+  if (bucket && bucket !== "all") params.set("bucket", bucket);
+  if (Number(page) > 1) params.set("page", String(page));
+  return params;
+}
+
+function dashboardHref(params, section) {
+  const query = params.toString();
+  return `/${query ? `?${query}` : ""}#${section}`;
+}
+
+function renderAnalysisStatus(analysis) {
+  if (!analysis) return "Open Analysis to load these stats.";
+  if (analysis.points_omitted === "all_history") return "Showing daily averages for all history. Select a shorter range to view individual shots.";
+  if (analysis.points_omitted === "range_limit") return "Showing daily averages. Individual shots are available for up to 30 days.";
+  if (analysis.points_omitted === "point_limit") return "Showing daily averages. Individual shots are available for ranges of up to 2,000 shots.";
+  return "";
 }
 
 function shiftDateText(dateText, days) {

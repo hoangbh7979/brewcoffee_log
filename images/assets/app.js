@@ -193,14 +193,29 @@ export function createRealtimeController(options = {}) {
   return { start, resume, stop };
 }
 
-export function applyRealtimeShot(currentState = {}, message = {}) {
+const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CHART_POINTS = 2_000;
+
+function bangkokDay(now = Date.now()) {
+  return new Date(now + BANGKOK_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function addDateToWindow(window, date) {
+  return {
+    min_date: !window?.min_date || date < window.min_date ? date : window.min_date,
+    max_date: !window?.max_date || date > window.max_date ? date : window.max_date,
+  };
+}
+
+export function applyRealtimeShot(currentState = {}, message = {}, now = Date.now()) {
   const id = String(message && message.id != null ? message.id : "").trim();
   const createdAt = Number(message && message.created_at);
   const shotMs = Number(message && message.shot_ms);
   if (!id || !Number.isFinite(createdAt) || !Number.isFinite(shotMs) || shotMs <= 0) {
     return { state: currentState, applied: false, reason: "invalid" };
   }
-  const shiftedDate = new Date(createdAt + 7 * 60 * 60 * 1000);
+  const shiftedDate = new Date(createdAt + BANGKOK_OFFSET_MS);
   if (!Number.isFinite(shiftedDate.getTime())) {
     return { state: currentState, applied: false, reason: "invalid" };
   }
@@ -208,8 +223,8 @@ export function applyRealtimeShot(currentState = {}, message = {}) {
   const rows = Array.isArray(currentState.rows) ? currentState.rows : [];
   const analysis = currentState.analysis && typeof currentState.analysis === "object"
     ? currentState.analysis
-    : {};
-  const points = Array.isArray(analysis.shot_points) ? analysis.shot_points : [];
+    : null;
+  const points = Array.isArray(analysis?.shot_points) ? analysis.shot_points : [];
   const realtimeIds = Array.isArray(currentState.realtimeIds) ? currentState.realtimeIds : [];
   if (
     realtimeIds.includes(id)
@@ -240,6 +255,7 @@ export function applyRealtimeShot(currentState = {}, message = {}) {
   };
   const next = {
     ...currentState,
+    window: addDateToWindow(currentState.window, shotDate),
     realtimeIds: [id, ...realtimeIds.filter((knownId) => knownId !== id)].slice(0, 200),
   };
 
@@ -271,19 +287,22 @@ export function applyRealtimeShot(currentState = {}, message = {}) {
       };
       if (page === 1) {
         next.rows = [row, ...rows]
-          .sort((left, right) => Number(right.created_at) - Number(left.created_at) || String(right.id).localeCompare(String(left.id)))
+          .sort((left, right) => Number(right.created_at) - Number(left.created_at)
+            || (right.brew_counter ?? -Infinity) - (left.brew_counter ?? -Infinity)
+            || (left.id < right.id ? 1 : left.id > right.id ? -1 : 0))
           .slice(0, pageSize);
       }
     }
   }
 
-  const currentAnalysisWindow = currentState.analysisWindow || analysis.window || {};
-  const analysisWindow = { ...currentAnalysisWindow };
-  if (!analysisWindow.min_date || shotDate < analysisWindow.min_date) analysisWindow.min_date = shotDate;
-  if (!analysisWindow.max_date || shotDate > analysisWindow.max_date) analysisWindow.max_date = shotDate;
+  const today = bangkokDay(now);
+  const analysisWindow = {
+    ...addDateToWindow(currentState.analysisWindow || analysis?.window, shotDate),
+    max_date: today,
+  };
   next.analysisWindow = analysisWindow;
 
-  const currentRange = currentState.analysisRange || analysis.range || {};
+  const currentRange = currentState.analysisRange || analysis?.range || {};
   const analysisRange = { ...currentRange };
   if (currentState.analysisAllHistory) {
     if (!analysisRange.start_date || shotDate < analysisRange.start_date) analysisRange.start_date = shotDate;
@@ -297,13 +316,9 @@ export function applyRealtimeShot(currentState = {}, message = {}) {
     && shotDate <= analysisRange.end_date
   );
 
-  const latestDate = analysisWindow.max_date || shotDate;
-  const latestDay = Date.parse(latestDate + "T00:00:00Z");
-  const recentStart = Number.isFinite(latestDay)
-    ? new Date(latestDay - 29 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
-    : latestDate;
-  const inRecent = shotDate >= recentStart && shotDate <= latestDate;
-  let analysisChanged = inRange || inRecent;
+  const recentStart = bangkokDay(now - 29 * DAY_MS);
+  const inRecent = shotDate >= recentStart && shotDate <= today;
+  const analysisChanged = Boolean(analysis && (inRange || inRecent));
 
   if (analysisChanged) {
     const nextAnalysis = {
@@ -355,8 +370,14 @@ export function applyRealtimeShot(currentState = {}, message = {}) {
       nextAnalysis.daily = nextDaily.sort((left, right) => String(left.date).localeCompare(String(right.date)));
 
       if (Array.isArray(analysis.shot_points)) {
-        nextAnalysis.shot_points = [...analysis.shot_points, { id, created_at: createdAt, shot_ms: shotMs }]
-          .sort((left, right) => Number(left.created_at) - Number(right.created_at) || String(left.id).localeCompare(String(right.id)));
+        if (total > MAX_CHART_POINTS) {
+          delete nextAnalysis.shot_points;
+          nextAnalysis.chart_mode = "daily";
+          nextAnalysis.points_omitted = "point_limit";
+        } else {
+          nextAnalysis.shot_points = [...analysis.shot_points, { id, created_at: createdAt, shot_ms: shotMs }]
+            .sort((left, right) => Number(left.created_at) - Number(right.created_at) || String(left.id).localeCompare(String(right.id)));
+        }
       }
     }
 
@@ -371,6 +392,53 @@ export function applyRealtimeShot(currentState = {}, message = {}) {
   }
 
   return { state: next, applied: true, shotsChanged, analysisChanged, shotDate };
+}
+
+// Reuse a pending request for identical normalized queries. An HTTP result may
+// already include a shot received on the socket, so merging events would risk
+// counting it twice in summaries. Keep the live state and retry that read once.
+function createRequestLane(read, revision) {
+  const pending = new Map();
+  let active;
+  let completed;
+
+  function snapshot(path) {
+    if (!pending.has(path)) {
+      const version = revision();
+      const promise = read(path).then((body) => ({ body, version })).finally(() => pending.delete(path));
+      pending.set(path, promise);
+    }
+    return pending.get(path);
+  }
+
+  function run(path, { start, accept, fail, coalesce }) {
+    if (active?.path === path) return active.promise;
+    if (coalesce && completed?.path === path && completed.version === revision() && Date.now() - completed.at < 750) {
+      return Promise.resolve(true);
+    }
+    const request = { path };
+    active = request;
+    start();
+    request.promise = (async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const { body, version } = await snapshot(path);
+        if (active !== request) return false;
+        if (version !== revision()) continue;
+        accept(body);
+        completed = { path, version, at: Date.now() };
+        return true;
+      }
+      throw new Error("live_update_during_refresh");
+    })().catch((error) => {
+      if (active === request) fail(error);
+      return false;
+    }).finally(() => {
+      if (active === request) active = null;
+    });
+    return request.promise;
+  }
+
+  return { run, cancel: () => { active = null; } };
 }
 
 function clientApp() {
@@ -391,27 +459,30 @@ function clientApp() {
     page: 1,
     pagination: { page: 1, page_size: 5, page_count: 1 },
     daySummary: { total: 0, consistent: 0, consistency_percent: 0 },
-    analysis: { total: 0, average_ms: 0, buckets: {}, daily: [] },
+    analysis: null,
     window: { min_date: "", max_date: "" },
     analysisRange: { start_date: "", end_date: "" },
     analysisWindow: { min_date: "", max_date: "" },
-    analysisAllHistory: true,
-    chartMode: new URL(location.href).searchParams.get("view") === "daily" ? "daily" : "shots",
+    analysisAllHistory: false,
+    chartMode: "shots",
     realtimeIds: [],
   };
 
   const elements = {
     table: document.getElementById("shotsTable"),
+    shotDateForm: document.getElementById("shotDateForm"),
     date: document.getElementById("dateInput"),
     resultCount: document.getElementById("resultCount"),
     pagination: document.getElementById("pagination"),
     filterChips: document.getElementById("filterChips"),
     bucketMix: document.getElementById("bucketMix"),
     chart: document.getElementById("trendChart"),
+    analysisDateForm: document.getElementById("analysisDateForm"),
     analysisStart: document.getElementById("analysisStart"),
     analysisEnd: document.getElementById("analysisEnd"),
     analysisAll: document.getElementById("analysisAll"),
     analysisPeriod: document.getElementById("analysisPeriod"),
+    analysisStatus: document.getElementById("analysisStatus"),
     livePill: document.getElementById("livePill"),
     liveStatus: document.getElementById("liveStatus"),
     toast: document.getElementById("toast"),
@@ -419,8 +490,13 @@ function clientApp() {
     dialogClose: document.getElementById("dialogClose"),
   };
 
-  let shotsRequest = 0;
-  let analysisRequest = 0;
+  let liveRevision = 0;
+  let shotSelection;
+  let analysisSelection;
+  let shotDataKey;
+  let analysisDataKey;
+  const shotsLane = createRequestLane(apiJson, () => liveRevision);
+  const analysisLane = createRequestLane(apiJson, () => liveRevision);
   let toastTimer = null;
   let needsAnalysisReconcile = false;
   let needsShotReconcile = false;
@@ -511,90 +587,239 @@ function clientApp() {
     return body;
   }
 
+  function isDate(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return false;
+    const date = new Date(value + "T00:00:00Z");
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  }
+
+  function dateInWindow(value, bounds) {
+    return isDate(value) && (!bounds.min_date || value >= bounds.min_date)
+      && (!bounds.max_date || value <= bounds.max_date);
+  }
+
+  function normalizeShotSelection(selection = {}) {
+    const page = Number.parseInt(selection.page, 10);
+    return {
+      date: dateInWindow(selection.date, state.window) ? selection.date : state.window.max_date || state.date,
+      filter: BUCKETS.some(({ key }) => key === selection.filter) ? selection.filter : "all",
+      page: Number.isFinite(page) ? Math.min(10_000, Math.max(1, page)) : 1,
+    };
+  }
+
+  function normalizeAnalysisSelection(selection = {}) {
+    const bounds = state.analysisWindow;
+    const latest = bounds.max_date || bangkokDay();
+    const all = Boolean(selection.all);
+    let start = all ? bounds.min_date || latest : dateInWindow(selection.start, bounds) ? selection.start : latest;
+    let end = all ? latest : dateInWindow(selection.end, bounds) ? selection.end : latest;
+    if (start > end) [start, end] = [end, start];
+    return { start, end, all, mode: selection.mode === "daily" ? "daily" : "shots" };
+  }
+
+  function shotSelectionFromUrl(url) {
+    return normalizeShotSelection({
+      date: url.searchParams.get("date"),
+      filter: url.searchParams.get("bucket"),
+      page: url.searchParams.get("page"),
+    });
+  }
+
+  function analysisSelectionFromUrl(url) {
+    const params = url.searchParams;
+    const start = params.get("analysis_start");
+    const end = params.get("analysis_end");
+    const mode = params.get("view");
+    const all = params.get("analysis_all") === "1";
+    if (url.hash !== "#analysis" && params.get("analysis") !== "1" && !all
+      && mode !== "shots" && mode !== "daily" && !isDate(start) && !isDate(end)) return null;
+    return normalizeAnalysisSelection({ start, end, all, mode });
+  }
+
+  function setShotParams(params, selection) {
+    if (selection.date) params.set("date", selection.date);
+    else params.delete("date");
+    if (selection.filter !== "all") params.set("bucket", selection.filter);
+    else params.delete("bucket");
+    if (selection.page > 1) params.set("page", String(selection.page));
+    else params.delete("page");
+  }
+
+  function shotPath(selection) {
+    const params = new URLSearchParams();
+    setShotParams(params, selection);
+    return pathWithQuery("/api/shots", params);
+  }
+
+  function analysisPath(selection) {
+    if (!selection) return "";
+    const params = new URLSearchParams();
+    if (selection.all) params.set("all", "1");
+    else {
+      if (selection.start) params.set("start", selection.start);
+      if (selection.end) params.set("end", selection.end);
+    }
+    if (selection.mode === "shots") params.set("include_points", "1");
+    return pathWithQuery("/api/analysis", params);
+  }
+
+  function pathWithQuery(path, params) {
+    const query = params.toString();
+    return path + (query ? "?" + query : "");
+  }
+
+  function pageHref(shots, analysis, hash) {
+    const url = new URL(location.href);
+    setShotParams(url.searchParams, shots);
+    for (const key of ["analysis", "analysis_start", "analysis_end", "analysis_all", "view"]) url.searchParams.delete(key);
+    if (analysis) {
+      url.searchParams.set("analysis", "1");
+      url.searchParams.set("view", analysis.mode);
+      if (analysis.all) url.searchParams.set("analysis_all", "1");
+      else {
+        if (analysis.start) url.searchParams.set("analysis_start", analysis.start);
+        if (analysis.end) url.searchParams.set("analysis_end", analysis.end);
+      }
+    }
+    return pathWithQuery(url.pathname, url.searchParams) + hash;
+  }
+
+  function applyShotData(body, initial = false) {
+    state.rows = Array.isArray(body.data) ? body.data : [];
+    state.total = Number(body.total) || 0;
+    state.pagination = normalizePagination(body.pagination, state.total);
+    state.page = state.pagination.page;
+    state.daySummary = body.day_summary || { total: 0, consistent: 0, consistency_percent: 0 };
+    state.date = body.selected_date || "";
+    state.filter = body.bucket || shotSelection?.filter || "all";
+    state.window = body.window || state.window;
+    if (!state.analysis) {
+      state.analysisWindow = {
+        min_date: state.window.min_date,
+        max_date: initial && isDate(elements.analysisEnd.max) ? elements.analysisEnd.max : bangkokDay(),
+      };
+    }
+    shotSelection = normalizeShotSelection({ date: state.date, filter: state.filter, page: state.page });
+    shotDataKey = shotPath(shotSelection);
+    renderShots();
+    syncControls();
+    updateSelectedMetrics();
+  }
+
+  function applyAnalysisData(analysis) {
+    if (!analysis?.range) throw new Error("invalid_analysis");
+    state.analysis = analysis;
+    state.analysisRange = analysis.range;
+    state.analysisWindow = analysis.window || state.analysisWindow;
+    state.analysisAllHistory = analysisSelection.all;
+    state.chartMode = actualChartMode(analysis);
+    analysisSelection = normalizeAnalysisSelection({
+      ...analysisSelection, start: analysis.range.start_date, end: analysis.range.end_date,
+    });
+    analysisDataKey = analysisPath(analysisSelection);
+    renderAnalysis();
+    setAnalysisStatus(analysisNotice(analysis.points_omitted), analysis.points_omitted ? "notice" : "ready");
+    syncControls();
+  }
+
   function hydrateInitialState() {
     const template = document.getElementById("initialState");
     if (!template) return false;
     try {
       const source = template.content ? template.content.textContent : template.textContent;
       const initial = JSON.parse(source || "{}");
-      if (!initial.shots || !initial.analysis) return false;
-      state.rows = Array.isArray(initial.shots.data) ? initial.shots.data : [];
-      state.total = Number(initial.shots.total) || 0;
-      state.pagination = normalizePagination(initial.shots.pagination, state.total);
-      state.page = state.pagination.page;
-      state.daySummary = initial.shots.day_summary || state.daySummary;
-      state.date = initial.shots.selected_date || "";
-      state.filter = initial.shots.bucket || "all";
-      state.window = initial.shots.window || state.window;
-      state.analysis = initial.analysis;
-      state.analysisRange = initial.analysis.range || state.analysisRange;
-      state.analysisWindow = initial.analysis.window || state.analysisWindow;
-      state.analysisAllHistory = isAllHistory();
-      syncDateControls();
-      syncAnalysisControls();
-      renderShots();
-      updateSelectedMetrics();
-      renderAnalysis();
-      renderHeroMetrics();
+      if (!initial.shots) return false;
+      applyShotData(initial.shots, true);
+      const url = new URL(location.href);
+      const intent = analysisSelectionFromUrl(url);
+      if (initial.analysis?.range) {
+        analysisSelection = intent || normalizeAnalysisSelection({
+          start: initial.analysis.range.start_date,
+          end: initial.analysis.range.end_date,
+          mode: actualChartMode(initial.analysis),
+        });
+        applyAnalysisData(initial.analysis);
+      } else {
+        selectAnalysis(intent);
+      }
       return true;
     } catch {
       return false;
     }
   }
 
-  async function loadShots(options = {}) {
-    const requestId = ++shotsRequest;
-    if (!options.silent) renderLoading();
+  function loadShots({ background = false } = {}) {
+    const key = shotPath(shotSelection);
+    const changing = shotDataKey !== key;
+    return shotsLane.run(key, {
+      coalesce: background && !changing,
+      start: () => { if (changing) renderLoading(); },
+      accept: applyShotData,
+      fail: () => {
+        if (changing) renderTableError();
+        showToast("Could not load the shot log. Try again.");
+      },
+    });
+  }
 
-    const params = new URLSearchParams();
-    if (state.date) params.set("date", state.date);
-    if (state.filter !== "all") params.set("bucket", state.filter);
-    if (state.page > 1) params.set("page", String(state.page));
+  function loadAnalysis({ background = false } = {}) {
+    if (!analysisSelection) return;
+    const key = analysisPath(analysisSelection);
+    return analysisLane.run(key, {
+      coalesce: background && analysisDataKey === key,
+      start: () => { if (!state.analysis) setAnalysisStatus("Loading analysis…", "loading"); },
+      accept: (body) => applyAnalysisData(body.data),
+      fail: () => setAnalysisStatus(state.analysis
+        ? "Could not refresh analysis. The last result is still shown."
+        : "Could not load analysis. Select Analysis to try again.", "error"),
+    });
+  }
 
-    try {
-      const body = await apiJson("/api/shots?" + params.toString());
-      if (requestId !== shotsRequest) return;
-      state.rows = Array.isArray(body.data) ? body.data : [];
-      state.total = Number(body.total) || 0;
-      state.pagination = normalizePagination(body.pagination, state.total);
-      state.page = state.pagination.page;
-      state.daySummary = body.day_summary || state.daySummary;
-      state.date = body.selected_date || state.date;
-      state.window = body.window || state.window;
+  function selectShots(selection) {
+    shotSelection = normalizeShotSelection(selection);
+    syncControls();
+    if (shotPath(shotSelection) !== shotDataKey) loadShots();
+    else {
+      shotsLane.cancel();
       renderShots();
-      syncDateControls();
-      updateSelectedMetrics();
-      syncUrl();
-    } catch (error) {
-      if (requestId !== shotsRequest) return;
-      if (!options.silent) renderTableError();
-      showToast("Could not load the shot log. Retrying shortly.");
     }
   }
 
-  async function loadAnalysis(options = {}) {
-    const requestId = ++analysisRequest;
-    try {
-      const params = new URLSearchParams();
-      if (!state.analysisAllHistory) {
-        params.set("start", state.analysisRange.start_date);
-        params.set("end", state.analysisRange.end_date);
-      } else {
-        params.set("all", "1");
+  function selectAnalysis(selection) {
+    const previous = analysisSelection;
+    analysisSelection = selection ? normalizeAnalysisSelection(selection) : null;
+    if (previous && analysisSelection && state.analysis && previous.mode !== analysisSelection.mode
+      && previous.all === analysisSelection.all && (previous.all
+        || (previous.start === analysisSelection.start && previous.end === analysisSelection.end))) {
+      const days = (Date.parse(analysisSelection.end) - Date.parse(analysisSelection.start)) / DAY_MS + 1;
+      const reason = analysisSelection.all ? "all_history"
+        : days > 30 ? "range_limit"
+          : state.analysis.total > MAX_CHART_POINTS ? "point_limit" : "";
+      if (analysisSelection.mode === "daily" || reason) {
+        const analysis = { ...state.analysis, chart_mode: "daily" };
+        delete analysis.shot_points;
+        delete analysis.points_omitted;
+        if (analysisSelection.mode === "shots") analysis.points_omitted = reason;
+        analysisLane.cancel();
+        applyAnalysisData(analysis);
+        return;
       }
-      if (options.includePoints || state.chartMode === "shots") params.set("include_points", "1");
-      const query = params.toString();
-      const body = await apiJson("/api/analysis" + (query ? "?" + query : ""));
-      if (requestId !== analysisRequest) return;
-      state.analysis = body.data || state.analysis;
-      state.analysisRange = state.analysis.range || state.analysisRange;
-      state.analysisWindow = state.analysis.window || state.analysisWindow;
-      if (state.analysisAllHistory) state.analysisAllHistory = isAllHistory();
-      syncAnalysisControls();
+    }
+    const key = analysisPath(analysisSelection);
+    if (!key || key !== analysisDataKey) {
+      analysisDataKey = null;
+      state.analysis = null;
+      state.analysisAllHistory = Boolean(analysisSelection?.all);
+      state.chartMode = analysisSelection?.mode || "shots";
+      state.analysisRange = {};
       renderAnalysis();
-      renderHeroMetrics();
-    } catch {
-      if (!options.silent) showToast("Analysis is temporarily unavailable.");
+    }
+    syncControls();
+    if (key && key !== analysisDataKey) loadAnalysis();
+    else if (!key) {
+      analysisLane.cancel();
+      needsAnalysisReconcile = false;
+      setAnalysisStatus("Open Analysis to load these stats.", "idle");
     }
   }
 
@@ -634,7 +859,6 @@ function clientApp() {
 
     const filterText = state.filter === "all" ? "shots" : bucketInfo(state.filter).label + " shots";
     elements.resultCount.textContent = state.total + " " + filterText;
-    renderPagination();
   }
 
   function normalizePagination(value, total) {
@@ -652,11 +876,7 @@ function clientApp() {
   }
 
   function paginationHref(targetPage) {
-    const params = new URLSearchParams();
-    if (state.date) params.set("date", state.date);
-    if (state.filter !== "all") params.set("bucket", state.filter);
-    if (targetPage > 1) params.set("page", String(targetPage));
-    return "/" + (params.toString() ? "?" + params.toString() : "") + "#shot-log";
+    return pageHref({ ...shotSelection, page: targetPage }, null, "#shot-log");
   }
 
   function renderPagination() {
@@ -686,38 +906,59 @@ function clientApp() {
       control(page - 1, "‹", "Previous") + '<span class="page-numbers">' + pages + "</span>" + control(page + 1, "›", "Next") + "</div>";
   }
 
-  function syncDateControls() {
-    elements.date.value = state.date;
+  function syncControls() {
+    if (!shotSelection) return;
+    elements.date.value = shotSelection.date;
     elements.date.min = state.window.min_date || "";
     elements.date.max = state.window.max_date || "";
-  }
+    for (const link of document.querySelectorAll("a[data-shot-date][data-date-step]")) {
+      const step = Number(link.dataset.dateStep);
+      const candidate = isDate(shotSelection.date) && (step === -1 || step === 1)
+        ? new Date(Date.parse(shotSelection.date + "T00:00:00Z") + step * DAY_MS).toISOString().slice(0, 10)
+        : "";
+      const enabled = dateInWindow(candidate, state.window);
+      link.dataset.shotDate = enabled ? candidate : "";
+      link.classList.toggle("disabled", !enabled);
+      if (enabled) {
+        link.href = pageHref({ ...shotSelection, date: candidate, page: 1 }, null, "#shot-log");
+        link.removeAttribute("aria-disabled");
+        link.removeAttribute("tabindex");
+      } else {
+        link.removeAttribute("href");
+        link.setAttribute("aria-disabled", "true");
+        link.setAttribute("tabindex", "-1");
+      }
+    }
+    for (const link of document.querySelectorAll("a[data-filter]")) {
+      const filter = link.dataset.filter;
+      link.classList.toggle("active", filter === shotSelection.filter);
+      link.href = pageHref({ ...shotSelection, filter, page: 1 }, null, "#shot-log");
+    }
+    for (const link of document.querySelectorAll("a[data-dashboard-section]")) {
+      link.href = pageHref(shotSelection, null, "#" + link.dataset.dashboardSection);
+    }
+    if (shotPath(shotSelection) === shotDataKey) renderPagination();
 
-  function syncAnalysisControls() {
-    elements.analysisStart.value = state.analysisRange.start_date || "";
-    elements.analysisEnd.value = state.analysisRange.end_date || "";
+    const selection = normalizeAnalysisSelection(analysisSelection || {});
+    elements.analysisStart.value = selection.start || "";
+    elements.analysisEnd.value = selection.end || "";
     elements.analysisStart.min = state.analysisWindow.min_date || "";
     elements.analysisStart.max = state.analysisWindow.max_date || "";
     elements.analysisEnd.min = state.analysisWindow.min_date || "";
     elements.analysisEnd.max = state.analysisWindow.max_date || "";
-    elements.analysisAll.classList.toggle("active", state.analysisAllHistory);
-  }
-
-  function isAllHistory() {
-    return Boolean(
-      state.analysisRange.start_date
-      && state.analysisRange.start_date === state.analysisWindow.min_date
-      && state.analysisRange.end_date === state.analysisWindow.max_date
-    );
-  }
-
-  function syncUrl() {
-    const url = new URL(location.href);
-    url.searchParams.set("date", state.date);
-    if (state.filter === "all") url.searchParams.delete("bucket");
-    else url.searchParams.set("bucket", state.filter);
-    if (state.page > 1) url.searchParams.set("page", String(state.page));
-    else url.searchParams.delete("page");
-    history.replaceState(null, "", url.pathname + "?" + url.searchParams.toString() + url.hash);
+    elements.analysisAll.classList.toggle("active", selection.all);
+    elements.analysisAll.href = pageHref(shotSelection, { ...selection, all: true }, "#analysis");
+    for (const link of document.querySelectorAll("a[data-analysis-open]")) {
+      link.href = pageHref(shotSelection, selection, "#analysis");
+    }
+    for (const link of document.querySelectorAll("a[data-chart-mode]")) {
+      const mode = link.dataset.chartMode;
+      const active = mode === state.chartMode;
+      link.classList.toggle("active", active);
+      if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+      link.href = pageHref(shotSelection, { ...selection, mode }, "#analysis");
+    }
   }
 
   function updateSelectedMetrics() {
@@ -730,24 +971,45 @@ function clientApp() {
 
   function renderHeroMetrics() {
     const analysis = state.analysis;
-    document.getElementById("metricTotal").textContent = String(analysis.total || 0);
-    document.getElementById("metricAverage").textContent = formatShot(analysis.average_ms);
-    document.getElementById("heroConsistency").textContent = (Number(analysis.consistency_30d_percent) || 0) + "%";
+    document.getElementById("metricTotal").textContent = analysis ? String(analysis.total || 0) : "—";
+    document.getElementById("metricAverage").textContent = analysis?.total ? formatShot(analysis.average_ms) : "—";
+    document.getElementById("heroConsistency").textContent = analysis
+      ? (Number(analysis.consistency_30d_percent) || 0) + "%"
+      : "—";
+  }
+
+  function actualChartMode(analysis) {
+    if (analysis.chart_mode === "shots" || analysis.chart_mode === "daily") return analysis.chart_mode;
+    return Array.isArray(analysis.shot_points) ? "shots" : "daily";
+  }
+
+  function analysisNotice(reason) {
+    if (reason === "all_history") return "Showing daily averages for all history. Select a shorter range to view individual shots.";
+    if (reason === "range_limit") return "Showing daily averages. Individual shots are available for up to 30 days.";
+    if (reason === "point_limit") return "Showing daily averages. Individual shots are available for ranges of up to 2,000 shots.";
+    return "";
+  }
+
+  function setAnalysisStatus(message, status) {
+    if (!elements.analysisStatus) return;
+    elements.analysisStatus.textContent = message;
+    elements.analysisStatus.dataset.state = status;
   }
 
   function renderAnalysis() {
     const analysis = state.analysis;
-    elements.analysisPeriod.textContent = analysisPeriodText(analysis);
-    elements.bucketMix.innerHTML = bucketMixMarkup(analysis);
-    elements.chart.innerHTML = trendChartMarkup(analysis, state.chartMode);
+    elements.analysisPeriod.textContent = analysis ? analysisPeriodText(analysis) : "Open analysis to see this range.";
+    elements.bucketMix.innerHTML = analysis ? bucketMixMarkup(analysis) : "";
+    elements.chart.innerHTML = analysis ? trendChartMarkup(analysis, state.chartMode) : "";
+    elements.chart.setAttribute("aria-label", state.chartMode === "shots"
+      ? "Extraction time by shot chart" : "Daily average extraction time chart");
+    renderHeroMetrics();
   }
 
   function analysisPeriodText(analysis) {
     if (!analysis || !analysis.range) return "No analysis range available";
     const range = analysis.range;
-    const window = analysis.window || {};
-    const allHistory = range.start_date === window.min_date && range.end_date === window.max_date;
-    const label = allHistory ? "All history" : "Selected range";
+    const label = state.analysisAllHistory ? "All history" : "Selected range";
     return label + " · " + formatDateLabel(range.start_date) + " → " + formatDateLabel(range.end_date) + " · " + (Number(analysis.total) || 0) + " shots · " + (Number(analysis.consistency_percent) || 0) + "% consistent at 24–27s";
   }
 
@@ -929,28 +1191,6 @@ function clientApp() {
     elements.dialog.showModal();
   }
 
-  function changeAnalysisRange(boundary, date) {
-    if (!date || date < state.analysisWindow.min_date || date > state.analysisWindow.max_date) return;
-    state.analysisAllHistory = false;
-    state.analysisRange[boundary] = date;
-    if (state.analysisRange.start_date > state.analysisRange.end_date) {
-      if (boundary === "start_date") state.analysisRange.end_date = date;
-      else state.analysisRange.start_date = date;
-    }
-    syncAnalysisControls();
-    loadAnalysis();
-  }
-
-  function showAllAnalysis() {
-    state.analysisAllHistory = true;
-    state.analysisRange = {
-      start_date: state.analysisWindow.min_date,
-      end_date: state.analysisWindow.max_date,
-    };
-    syncAnalysisControls();
-    loadAnalysis();
-  }
-
   function showToast(message) {
     elements.toast.textContent = message;
     elements.toast.classList.add("show");
@@ -965,18 +1205,90 @@ function clientApp() {
 
   function applyRealtimeMessage(message) {
     const result = applyRealtimeShot(state, message);
-    if (!result.applied) return;
+    if (!result.applied) {
+      // One panel may have completed its HTTP read before the other. Even
+      // when the first already has this shot, guard the other pending snapshot.
+      if (result.reason === "duplicate") {
+        const id = String(message.id).trim();
+        if (!state.realtimeIds.includes(id)) {
+          liveRevision += 1;
+          state.realtimeIds = [id, ...state.realtimeIds].slice(0, 200);
+        }
+      }
+      return;
+    }
+    liveRevision += 1;
     Object.assign(state, result.state);
-    if (result.shotsChanged) {
+    if (result.shotsChanged && shotPath(shotSelection) === shotDataKey) {
       renderShots();
       updateSelectedMetrics();
-    } else {
+    } else if (!result.shotsChanged) {
       showToast("A new extraction was added to " + formatDateLabel(result.shotDate) + ".");
     }
     if (result.analysisChanged) {
+      state.chartMode = actualChartMode(state.analysis);
       renderAnalysis();
-      renderHeroMetrics();
+      if (elements.analysisStatus?.dataset.state !== "error") {
+        setAnalysisStatus(analysisNotice(state.analysis.points_omitted), state.analysis.points_omitted ? "notice" : "ready");
+      }
     }
+    syncControls();
+  }
+
+  function pushNavigation(href) {
+    if (new URL(href, location.href).href !== location.href) history.pushState(null, "", href);
+  }
+
+  function navigateShots(selection) {
+    const target = normalizeShotSelection(selection);
+    pushNavigation(pageHref(target, null, "#shot-log"));
+    selectAnalysis(null);
+    selectShots(target);
+  }
+
+  function navigateDashboard(section) {
+    pushNavigation(pageHref(shotSelection, null, "#" + section));
+    selectAnalysis(null);
+    document.getElementById(section)?.scrollIntoView?.();
+  }
+
+  function navigateAnalysis(selection, scroll = false) {
+    const target = normalizeAnalysisSelection(selection);
+    const retry = analysisDataKey === analysisPath(target) && elements.analysisStatus?.dataset.state === "error";
+    pushNavigation(pageHref(shotSelection, target, "#analysis"));
+    selectAnalysis(target);
+    if (retry) loadAnalysis();
+    if (scroll) document.getElementById("analysis")?.scrollIntoView?.();
+  }
+
+  function synchronizeLocation() {
+    const url = new URL(location.href);
+    selectShots(shotSelectionFromUrl(url));
+    selectAnalysis(analysisSelectionFromUrl(url));
+  }
+
+  function handleNavigationClick(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest?.(
+      "a[data-analysis-open], a[data-shot-date], a[data-filter], #pagination a[href], a#analysisAll, a[data-chart-mode], "
+      + 'a[data-dashboard-section], a[href="#overview"], a[href="#shot-log"], a[href="#top"]'
+    );
+    if (!link || !link.getAttribute("href") || link.hasAttribute("download")
+      || (link.target && link.target !== "_self") || link.getAttribute("aria-disabled") === "true") return;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || url.pathname !== location.pathname) return;
+    event.preventDefault();
+    const fragment = link.getAttribute("href");
+    const dashboard = link.dataset.dashboardSection
+      || (["#overview", "#shot-log", "#top"].includes(fragment) ? fragment.slice(1) : "");
+    const selection = analysisSelection || normalizeAnalysisSelection();
+    if (link.dataset.analysisOpen !== undefined) navigateAnalysis(selection, true);
+    else if (dashboard) navigateDashboard(dashboard);
+    else if (link.id === "analysisAll") navigateAnalysis({ ...selection, all: true });
+    else if (link.dataset.chartMode) navigateAnalysis({ ...selection, mode: link.dataset.chartMode });
+    else if (link.dataset.shotDate) navigateShots({ ...shotSelection, date: link.dataset.shotDate, page: 1 });
+    else if (link.dataset.filter) navigateShots({ ...shotSelection, filter: link.dataset.filter, page: 1 });
+    else navigateShots({ ...shotSelection, page: url.searchParams.get("page") });
   }
 
   const realtime = createRealtimeController({
@@ -987,10 +1299,10 @@ function clientApp() {
     setStatus: setLiveStatus,
     refresh: (reason) => {
       needsShotReconcile = false;
-      loadShots({ silent: true });
-      if (reason === "resume") {
+      loadShots({ background: true });
+      if (reason === "resume" && analysisSelection) {
         needsAnalysisReconcile = false;
-        loadAnalysis({ silent: true });
+        loadAnalysis({ background: true });
       }
     },
     onMessage: (event) => {
@@ -1003,13 +1315,15 @@ function clientApp() {
       if (["closed", "error", "timeout", "socket_factory_error"].includes(type)) {
         needsAnalysisReconcile = true;
         needsShotReconcile = true;
-      } else if (type === "open" && needsAnalysisReconcile && document.visibilityState === "visible") {
-        needsAnalysisReconcile = false;
+      } else if (type === "open" && document.visibilityState === "visible") {
         if (needsShotReconcile) {
           needsShotReconcile = false;
-          loadShots({ silent: true });
+          loadShots({ background: true });
         }
-        loadAnalysis({ silent: true });
+        if (needsAnalysisReconcile) {
+          needsAnalysisReconcile = false;
+          if (analysisSelection) loadAnalysis({ background: true });
+        }
       }
     },
     timers: window,
@@ -1018,9 +1332,23 @@ function clientApp() {
   });
 
   if (!hydrateInitialState()) {
-    loadShots({ silent: true });
-    loadAnalysis({ silent: true });
+    const url = new URL(location.href);
+    selectShots(shotSelectionFromUrl(url));
+    selectAnalysis(analysisSelectionFromUrl(url));
   }
+  document.addEventListener("click", handleNavigationClick);
+  elements.shotDateForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    navigateShots({ ...shotSelection, date: elements.date.value, page: 1 });
+  });
+  elements.analysisDateForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    navigateAnalysis({
+      start: elements.analysisStart.value,
+      end: elements.analysisEnd.value,
+      mode: analysisSelection?.mode,
+    });
+  });
   elements.table.addEventListener("click", (event) => {
     const row = event.target.closest("[data-row-index]");
     if (row) openShot(Number(row.dataset.rowIndex));
@@ -1054,7 +1382,23 @@ function clientApp() {
     realtime.resume();
   });
   window.addEventListener("online", () => realtime.resume());
-  window.addEventListener("pagehide", () => realtime.stop(), { once: true });
+  window.addEventListener("popstate", synchronizeLocation);
+  window.addEventListener("hashchange", () => {
+    if (location.hash === "#analysis" && !analysisSelection) {
+      selectAnalysis(analysisSelectionFromUrl(new URL(location.href)));
+    } else if (analysisSelection && ["#overview", "#shot-log", "#top"].includes(location.hash)) {
+      history.replaceState(null, "", pageHref(shotSelection, null, location.hash));
+      selectAnalysis(null);
+    }
+  });
+  window.addEventListener("pagehide", () => realtime.stop());
+  window.addEventListener("pageshow", ({ persisted }) => {
+    if (persisted) {
+      synchronizeLocation();
+      realtime.start();
+      realtime.resume();
+    }
+  });
   realtime.start();
 }
 

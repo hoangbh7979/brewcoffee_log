@@ -68,7 +68,9 @@ test("analysis opens the current Bangkok day even when its latest D1 record is o
   assert.equal(result.average_ms, 0);
   assert.deepEqual(result.daily, []);
   assert.deepEqual(result.recent_30d, { total: 0, consistent: 0 });
+  assert.equal(result.chart_mode, "shots");
   assert.deepEqual(result.shot_points, []);
+  assert.equal(Object.hasOwn(result, "points_omitted"), false);
 });
 
 test("daily pagination counts the selected bucket but summarizes the whole Bangkok day", async (t) => {
@@ -149,11 +151,13 @@ test("daily log and analysis agree at every shot bucket and Bangkok midnight bou
     date, count: 11, sum_ms: 283_999.5, consistent: 4,
     average_ms: 283_999.5 / 11, consistency_percent: 36,
   }]);
+  assert.equal(analysis.chart_mode, "daily");
   assert.equal(Object.hasOwn(analysis, "shot_points"), false);
+  assert.equal(Object.hasOwn(analysis, "points_omitted"), false);
 });
 
-test("all-history analysis keeps the last 30 Bangkok dates independent of selection", async (t) => {
-  const { env, insert } = shotsDb(t);
+test("all history reuses day counts for recent totals and uses daily mode without reading points", async (t) => {
+  const { env, insert, queries } = shotsDb(t);
   const oldest = Date.parse("2026-01-09T17:00:00Z");
   const { start: recentStart, end: recentEnd } = historyWindow(NOW);
   insert("oldest", oldest, 24_000);
@@ -163,8 +167,8 @@ test("all-history analysis keeps the last 30 Bangkok dates independent of select
   insert("recent-end", recentEnd - 1, 25_000);
   insert("after-recent", recentEnd, 24_000);
 
-  const all = await getShotAnalysis(env, { now: NOW, allHistory: true, includePoints: true });
-  const custom = await getShotAnalysis(env, { now: NOW, start: "2026-01-10", end: "2026-01-10" });
+  const bounds = { minDate: "2026-01-10", maxDate: "2026-08-06" };
+  const all = await getShotAnalysis(env, { now: NOW, bounds, allHistory: true, includePoints: true });
 
   assert.deepEqual(all.range, { start_date: "2026-01-10", end_date: "2026-08-05" });
   assert.equal(all.total, 5);
@@ -177,18 +181,159 @@ test("all-history analysis keeps the last 30 Bangkok dates independent of select
     ["2026-07-07", 2, 47_000, 1],
     ["2026-08-05", 1, 25_000, 1],
   ]);
-  assert.deepEqual(all.shot_points, [
-    { id: "oldest", created_at: oldest, shot_ms: 24_000 },
-    { id: "before-recent", created_at: recentStart - 1, shot_ms: 30_001 },
-    { id: "recent-a", created_at: recentStart, shot_ms: 27_000 },
-    { id: "recent-b", created_at: recentStart, shot_ms: 20_000 },
-    { id: "recent-end", created_at: recentEnd - 1, shot_ms: 25_000 },
-  ]);
+  assertDailyFallback(all, "all_history");
+  assert.deepEqual(queryBindings(queries), [[oldest, recentEnd]]);
+
+  queries.length = 0;
+  const custom = await getShotAnalysis(env, { now: NOW, bounds, start: "2026-01-10", end: "2026-01-10" });
   assert.equal(custom.total, 1);
+  assert.deepEqual(custom.daily.map((row) => row.date), ["2026-01-10"]);
+  assert.deepEqual(queryBindings(queries), [
+    [oldest, dateRangeForBangkokDay("2026-01-10").end],
+    [recentStart, recentEnd],
+  ]);
   for (const result of [all, custom]) {
     assert.deepEqual(result.recent_30d, { total: 3, consistent: 2 });
     assert.equal(result.consistency_30d_percent, 67);
   }
+});
+
+test("adjacent Bangkok windows group only the selected date and retain independent totals", async (t) => {
+  const { env, insert, queries } = shotsDb(t);
+  const selected = dateRangeForBangkokDay("2026-07-06");
+  const recent = historyWindow(NOW);
+  assert.equal(selected.end, recent.start);
+  insert("before-selected", selected.start - 1, 25_000);
+  insert("selected-start", selected.start, 24_000);
+  insert("selected-end", selected.end - 0.25, 30_001);
+  insert("recent-start", recent.start, 21_000);
+  insert("recent-end", recent.end - 1, 26_000);
+  insert("after-recent", recent.end, 27_000);
+
+  const result = await getShotAnalysis(env, {
+    now: NOW,
+    bounds: { minDate: "2026-07-05", maxDate: "2026-08-06" },
+    start: "2026-07-06",
+    end: "2026-07-06",
+  });
+
+  assert.equal(result.total, 2);
+  assert.equal(result.sum_ms, 54_001);
+  assert.deepEqual(result.daily.map((row) => row.date), ["2026-07-06"]);
+  assert.deepEqual(result.recent_30d, { total: 2, consistent: 1 });
+  assert.deepEqual(queryBindings(queries), [[selected.start, selected.end], [recent.start, recent.end]]);
+  assert.match(queries[0].sql, /\bGROUP BY date\b/i);
+  assert.doesNotMatch(queries[1].sql, /\bGROUP BY\b/i);
+});
+
+test("an overlapping selection groups its own days and counts only the uncovered recent intervals", async (t) => {
+  const { env, insert, queries } = shotsDb(t);
+  const date = "2026-07-26";
+  const selected = dateRangeForBangkokDay(date);
+  const recent = historyWindow(NOW);
+  insert("before-recent", recent.start - 1, 25_100);
+  insert("recent-start", recent.start, 30_001);
+  insert("before-selected", selected.start - 1, 24_000);
+  insert("selected-start", selected.start, 27_000);
+  insert("selected-end", selected.end - 0.25, 29_500);
+  insert("after-selected", selected.end, 25_100);
+  insert("recent-end", recent.end - 1, 20_400);
+  insert("after-recent", recent.end, 24_000);
+
+  const result = await getShotAnalysis(env, {
+    now: NOW,
+    bounds: { minDate: "2026-07-06", maxDate: "2026-08-06" },
+    start: date,
+    end: date,
+  });
+
+  assert.equal(result.total, 2);
+  assert.equal(result.average_ms, 28_250);
+  assert.equal(result.consistency_percent, 50);
+  assert.deepEqual(result.daily.map((row) => row.date), [date]);
+  assert.deepEqual(result.recent_30d, { total: 6, consistent: 3 });
+  assert.equal(result.consistency_30d_percent, 50);
+  assert.deepEqual(queryBindings(queries), [
+    [selected.start, selected.end],
+    [recent.start, selected.start, selected.end, recent.end],
+  ]);
+  assert.match(queries[0].sql, /\bGROUP BY date\b/i);
+  assert.match(queries[1].sql, /\bUNION ALL\b/i);
+  assert.doesNotMatch(queries[1].sql, /\bGROUP BY\b/i);
+});
+
+test("scatter supports 30 normalized Bangkok dates in stable order but not 31", async (t) => {
+  const { env, insert, queries } = shotsDb(t);
+  const recent = historyWindow(NOW);
+  const earlier = dateRangeForBangkokDay("2026-07-06");
+  insert("earlier", recent.start - 1, 30_001);
+  insert("recent-b", recent.start, 20_000, 10);
+  insert("recent-a", recent.start, 27_000, 3);
+  insert("recent-end", recent.end - 1, 25_000);
+  insert("after-recent", recent.end, 24_000);
+  const options = {
+    now: NOW,
+    bounds: { minDate: "2026-07-06", maxDate: "2026-08-06" },
+    includePoints: true,
+    start: recent.maxDate,
+  };
+
+  const scatter = await getShotAnalysis(env, { ...options, end: recent.minDate });
+  assert.equal(scatter.chart_mode, "shots");
+  assert.equal(Object.hasOwn(scatter, "points_omitted"), false);
+  assert.deepEqual(scatter.range, { start_date: recent.minDate, end_date: recent.maxDate });
+  assert.deepEqual(scatter.shot_points, [
+    { id: "recent-a", created_at: recent.start, shot_ms: 27_000 },
+    { id: "recent-b", created_at: recent.start, shot_ms: 20_000 },
+    { id: "recent-end", created_at: recent.end - 1, shot_ms: 25_000 },
+  ]);
+  assert.deepEqual(queryBindings(queries), [[recent.start, recent.end], [recent.start, recent.end, 2_001]]);
+
+  queries.length = 0;
+  const daily = await getShotAnalysis(env, { ...options, end: "2026-07-06" });
+  assertDailyFallback(daily, "range_limit");
+  assert.deepEqual(daily.range, { start_date: "2026-07-06", end_date: recent.maxDate });
+  assert.equal(daily.total, 4);
+  assert.deepEqual(daily.recent_30d, { total: 3, consistent: 2 });
+  assert.deepEqual(queryBindings(queries), [[earlier.start, recent.end]]);
+});
+
+test("scatter never returns partial points above the cap even if shots arrive after aggregation", async (t) => {
+  let insertDuringPointRead = false;
+  const { env, insert, queries } = shotsDb(t, ({ bindings }) => {
+    if (insertDuringPointRead && bindings.length === 3) {
+      insert("late-a", NOW + 2_000, 25_000);
+      insert("late-b", NOW + 2_001, 25_000);
+    }
+  });
+  const day = dateRangeForBangkokDay("2026-08-05");
+  const recent = historyWindow(NOW);
+  const options = { now: NOW, bounds: { minDate: "2026-08-05", maxDate: "2026-08-05" }, includePoints: true };
+  const aggregates = [[day.start, day.end], [recent.start, day.start]];
+  const points = [day.start, day.end, 2_001];
+  for (let i = 0; i < 2_000; i++) insert(`shot-${i}`, NOW + i, 25_000);
+
+  const exact = await getShotAnalysis(env, options);
+  assert.equal(exact.chart_mode, "shots");
+  assert.equal(exact.shot_points.length, 2_000);
+  assert.equal(exact.total, 2_000);
+  assert.deepEqual(queryBindings(queries), [...aggregates, points]);
+
+  queries.length = 0;
+  insertDuringPointRead = true;
+  const raced = await getShotAnalysis(env, options);
+  insertDuringPointRead = false;
+  assert.equal(raced.total, 2_000, "aggregation completed before the extra shots arrived");
+  assertDailyFallback(raced, "point_limit");
+  assert.deepEqual(queryBindings(queries), [...aggregates, points]);
+  assert.match(queries[2].sql, /\bLIMIT\s+\?/i);
+
+  queries.length = 0;
+  const over = await getShotAnalysis(env, options);
+  assertDailyFallback(over, "point_limit");
+  assert.equal(over.total, 2_002);
+  assert.equal(over.average_ms, 25_000);
+  assert.deepEqual(queryBindings(queries), aggregates);
 });
 
 test("shot bounds use two index-friendly ordered lookups", async (t) => {
@@ -203,11 +348,21 @@ test("shot bounds use two index-friendly ordered lookups", async (t) => {
 
   assert.deepEqual(bounds, { minDate: "2026-01-10", maxDate: "2026-08-05" });
   assert.equal(queries.length, 2);
-  assert.ok(queries.every((sql) => sql.includes("ORDER BY created_at") && sql.includes("LIMIT 1")));
-  assert.ok(queries.every((sql) => !sql.includes("MIN(") && !sql.includes("MAX(")));
+  assert.ok(queries.every(({ sql }) => sql.includes("ORDER BY created_at") && sql.includes("LIMIT 1")));
+  assert.ok(queries.every(({ sql }) => !sql.includes("MIN(") && !sql.includes("MAX(")));
 });
 
-function shotsDb(t) {
+function assertDailyFallback(result, reason) {
+  assert.equal(result.chart_mode, "daily");
+  assert.equal(result.points_omitted, reason);
+  assert.equal(Object.hasOwn(result, "shot_points"), false);
+}
+
+function queryBindings(queries) {
+  return queries.map(({ bindings }) => bindings);
+}
+
+function shotsDb(t, beforeQuery = () => {}) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   db.exec(SCHEMA_SQL);
@@ -215,15 +370,20 @@ function shotsDb(t) {
     INSERT INTO shots (id, created_at, shot_ms, brew_counter, avg_ms) VALUES (?, ?, ?, ?, ?)
   `);
   const queries = [];
+  const recordQuery = (sql, bindings) => {
+    const query = { sql, bindings };
+    queries.push(query);
+    beforeQuery(query);
+  };
   const prepare = (sql, bindings = []) => ({
     bind: (...values) => prepare(sql, values),
     async first() {
-      queries.push(sql);
+      recordQuery(sql, bindings);
       const row = db.prepare(sql).get(...bindings);
       return row ? { ...row } : null;
     },
     async all() {
-      queries.push(sql);
+      recordQuery(sql, bindings);
       return { results: db.prepare(sql).all(...bindings).map((row) => ({ ...row })) };
     },
   });

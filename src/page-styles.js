@@ -405,6 +405,9 @@ main { width: min(var(--max), calc(100vw - 48px)); margin: 0 auto; }
 .analysis-date-controls .icon-button.active { color: var(--ink); background: var(--cream); }
 .range-arrow { align-self: center; color: var(--dim); }
 .analysis-period { margin: -18px 0 24px; color: var(--dim); font-size: 11px; text-align: right; }
+.analysis-status { margin: -18px 0 24px; color: var(--dim); font-size: 12px; }
+.analysis-period:empty, .analysis-status:empty { display: none; }
+.analysis-status:not(:empty) + .analysis-period { margin-top: 0; }
 
 .panel {
   border: 1px solid var(--line);

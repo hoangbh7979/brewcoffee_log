@@ -67,7 +67,7 @@ test("renderHomePage includes a paginated daily log, range controls, and an SSR 
   assert.match(html, /value="2026-08-05"/);
   assert.doesNotMatch(html, /class="brand-intro"/);
   assert.doesNotMatch(html, /class="header-kicker"/);
-  assert.match(html, /class="header-brand" href="#overview" aria-label="UT-TAM Brew Coffee home"/);
+  assert.match(html, /class="header-brand" href="\/\?date=2026-08-05&amp;page=2#overview" aria-label="UT-TAM Brew Coffee home"/);
   assert.match(html, /src="\/ut_tam_logo_dark\.png" width="152" height="100" alt="UT-TAM Brew Coffee"/);
   assert.ok(primaryNav);
   assert.doesNotMatch(primaryNav[0], /header-brand|livePill/);
@@ -83,12 +83,12 @@ test("renderHomePage includes a paginated daily log, range controls, and an SSR 
   assert.match(html, /rel="apple-touch-icon" sizes="1024x1024" href="\/favicon_logo2_transparent\.png\?v=7"/);
   assert.match(html, /class="header-layout"[\s\S]*class="nav-shell"/);
   assert.match(html, /class="chart-scroll-hint"/);
-  assert.match(html, /id="dateForm" method="get"/);
+  assert.match(html, /id="shotDateForm" method="get"/);
   assert.match(html, /name="date"/);
   assert.match(html, /href="\/\?date=2026-08-04&amp;bucket=all#shot-log"/);
-  assert.match(html, /class="icon-button disabled" aria-disabled="true">›/);
+  assert.match(html, /class="icon-button disabled" data-shot-date="" data-date-step="1"[^>]* aria-disabled="true"[^>]*>›/);
   assert.match(html, /class="[^"]*\bdate-submit\b[^"]*"/);
-  assert.match(html, /getElementById\("dateForm"\)/);
+  assert.match(html, /getElementById\("shotDateForm"\)/);
   assert.doesNotMatch(html, /id="previousDay"|id="nextDay"/);
   assert.match(html, /id="pagination"/);
   assert.match(html, /id="pageSummary">Showing 6\u201310 of 75 shots/);
@@ -103,7 +103,7 @@ test("renderHomePage includes a paginated daily log, range controls, and an SSR 
   assert.match(html, /id="analysisDateForm" method="get" action="\/#analysis"/);
   assert.match(html, /name="analysis_start"/);
   assert.match(html, /name="analysis_end"/);
-  assert.match(html, /id="analysisAll"[^>]*href="\/\?date=2026-08-05&amp;page=2&amp;analysis_all=1&amp;view=daily#analysis"/);
+  assert.match(html, /id="analysisAll"[^>]*href="\/\?date=2026-08-05&amp;page=2&amp;analysis=1&amp;analysis_all=1&amp;view=daily#analysis"/);
   assert.match(html, /id="bucketMix"/);
   assert.doesNotMatch(html, /distributionList|distributionTotal|<span>Shot distribution<\/span>/);
   assert.doesNotMatch(clientSource, /distributionList|distributionTotal|distribution-row/);
@@ -121,8 +121,41 @@ test("renderHomePage includes a paginated daily log, range controls, and an SSR 
   assert.match(trendChart[1], /class="trend-line"/);
   assert.equal((trendChart[1].match(/class="trend-point"/g) || []).length, 3);
   assert.match(html, /<script nonce="test-nonce">/);
-  assert.match(html, /<script type="module" src="\/assets\/app\.js"><\/script>/);
+  assert.match(html, /<script type="module" src="\/assets\/app\.js\?v=[a-z0-9-]+"><\/script>/);
   assert.doesNotMatch(html, /createRealtimeController|applyRealtimeShot/);
+});
+
+test("the shot log renders unloaded analysis with a non-JavaScript link to request it", async () => {
+  const html = await renderHomePage({
+    analysisToday: "2026-08-06",
+    shots: {
+      data: [], total: 0, selected_date: "2026-08-05", bucket: "all",
+      window: { min_date: "2026-01-10", max_date: "2026-08-05" },
+    },
+  }).text();
+  assert.match(html, /id="heroConsistency">—</);
+  assert.match(html, /id="metricTotal">—</);
+  assert.match(html, /id="analysisStatus"[^>]*>Open Analysis to load these stats\./);
+  assert.match(html, /id="analysisStart"[^>]*value="2026-08-06"[^>]*min="2026-01-10"/);
+  assert.match(html, /href="\/\?date=2026-08-05&amp;analysis=1#analysis"[^>]*data-analysis-open/);
+  assert.match(html, /href="#shot-log" data-nav="shot-log" data-dashboard-section="shot-log"/);
+  assert.match(html, /<template id="initialState">[^<]*&quot;analysis&quot;:null/);
+});
+
+test("all-history fallback explains the daily chart and keeps the all-history link state", async () => {
+  const html = await renderHomePage({
+    view: "shots",
+    analysisAllHistory: true,
+    analysis: {
+      chart_mode: "daily", points_omitted: "all_history", total: 2,
+      daily: [{ date: "2026-08-04", count: 2, average_ms: 25_000, consistency_percent: 100 }],
+      range: { start_date: "2026-01-10", end_date: "2026-08-05" },
+    },
+  }).text();
+  assert.match(html, /id="analysisStatus"[^>]*>Showing daily averages for all history/);
+  assert.match(html, /class="chart-mode-link active" data-chart-mode="daily"[^>]*analysis_all=1[^>]*view=daily/);
+  assert.match(html, /class="trend-point"/);
+  assert.doesNotMatch(html, /class="scatter-point"/);
 });
 
 test("renderHomePage keeps small donut shares in the legend instead of overlapping the chart", async () => {

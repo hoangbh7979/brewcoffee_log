@@ -5,7 +5,7 @@ import { corsHeaders, json, methodNotAllowed, text } from "./http.js";
 import { isAllowedOrigin } from "./origin.js";
 import { PAGE_STYLES } from "./page-styles.js";
 import { renderHomePage } from "./page.js";
-import { getShotAnalysis, getShotBounds, getShotsForDate, listShots } from "./shots.js";
+import { bangkokDate, dateRangeForBangkokDay, getShotAnalysis, getShotBounds, getShotsForDate, listShots } from "./shots.js";
 import { handleWsIngest } from "./ws-ingest.js";
 
 export { ShotHub } from "./shot-hub.js";
@@ -51,7 +51,24 @@ async function routeRequest(request, env) {
   if (url.pathname === "/") {
     if (request.method !== "GET" && request.method !== "HEAD") return methodNotAllowed(["GET", "HEAD"]);
     if (!env.DB) return new Response("DB not bound", { status: 500 });
-    const view = url.searchParams.get("view") === "daily" ? "daily" : "shots";
+    const nonce = crypto.randomUUID();
+    if (request.method === "HEAD") {
+      return withSecurityHeaders(new Response(null, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+        },
+      }), nonce);
+    }
+    const viewParam = url.searchParams.get("view");
+    const view = viewParam === "daily" ? "daily" : "shots";
+    const start = url.searchParams.get("analysis_start") || "";
+    const end = url.searchParams.get("analysis_end") || "";
+    const allHistory = url.searchParams.get("analysis_all") === "1";
+    // URL fragments aren't sent to the server. #analysis alone loads via the browser module.
+    const wantsAnalysis = url.searchParams.get("analysis") === "1" || allHistory
+      || viewParam === "daily" || viewParam === "shots"
+      || dateRangeForBangkokDay(start) !== null || dateRangeForBangkokDay(end) !== null;
     const now = Date.now();
     const bounds = await getShotBounds(env, now);
     const [shots, analysis] = await Promise.all([
@@ -62,21 +79,22 @@ async function routeRequest(request, env) {
         now,
         bounds,
       }),
-      getShotAnalysis(env, {
-        start: url.searchParams.get("analysis_start") || "",
-        end: url.searchParams.get("analysis_end") || "",
-        allHistory: url.searchParams.get("analysis_all") === "1",
+      wantsAnalysis ? getShotAnalysis(env, {
+        start,
+        end,
+        allHistory,
         includePoints: view === "shots",
         now,
         bounds,
-      }),
+      }) : null,
     ]);
-    const nonce = crypto.randomUUID();
     return withSecurityHeaders(renderHomePage({
       shots,
       analysis,
       nonce,
       view,
+      analysisAllHistory: allHistory,
+      analysisToday: bangkokDate(now),
     }), nonce);
   }
 

@@ -5,6 +5,8 @@ import {
 import { clampInt } from "./format.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_POINT_DAYS = 30;
+const MAX_POINT_ROWS = 2_000;
 const SHOT_COLUMNS = "id, created_at, shot_ms, brew_counter, avg_ms";
 const SHOT_BUCKETS = {
   under20: { column: "under20", predicate: "shot_ms < 20000" },
@@ -185,25 +187,19 @@ export async function getShotAnalysis(env, options = {}) {
   const bounds = { ...dataBounds, maxDate: bangkokDate(now) };
   const range = resolveAnalysisRange(options, bounds);
   const recent = historyWindow(now);
-  const aggregatesPromise = getDailyAnalysisAggregates(env, range, recent);
-  const pointsPromise = options.includePoints
-    ? env.DB.prepare(
-      `SELECT id, created_at, shot_ms
-       FROM shots
-       WHERE created_at >= ? AND created_at < ?
-       ORDER BY created_at ASC, id ASC`
-    ).bind(range.start, range.end).all()
-    : Promise.resolve(null);
-  const [aggregates, pointsResult] = await Promise.all([aggregatesPromise, pointsPromise]);
-
+  const aggregates = await getDailyAnalysisAggregates(env, range, recent);
   const summary = aggregates.summary;
   const total = numericCount(summary.total);
   const sumMs = numericSum(summary.sum_ms);
   const consistent = numericCount(summary.consistent);
   const recentTotal = numericCount(aggregates.recent.total);
   const recentConsistent = numericCount(aggregates.recent.consistent);
+  const chart = options.includePoints
+    ? await getAnalysisChart(env, range, total, options.allHistory)
+    : { chart_mode: "daily" };
 
-  const result = {
+  return {
+    ...chart,
     total,
     sum_ms: sumMs,
     average_ms: total > 0 ? sumMs / total : 0,
@@ -237,41 +233,85 @@ export async function getShotAnalysis(env, options = {}) {
     range: { start_date: range.startDate, end_date: range.endDate },
     window: { min_date: bounds.minDate, max_date: bounds.maxDate },
   };
-  if (options.includePoints) {
-    result.shot_points = (pointsResult.results || []).map((row) => ({
+}
+
+async function getAnalysisChart(env, range, total, allHistory) {
+  if (allHistory) return { chart_mode: "daily", points_omitted: "all_history" };
+  if (range.end - range.start > MAX_POINT_DAYS * DAY_MS) {
+    return { chart_mode: "daily", points_omitted: "range_limit" };
+  }
+  if (total > MAX_POINT_ROWS) return { chart_mode: "daily", points_omitted: "point_limit" };
+  if (total === 0) return { chart_mode: "shots", shot_points: [] };
+
+  // An insert after aggregation must not turn a bounded request into an unbounded point read.
+  const { results } = await env.DB.prepare(
+    `SELECT id, created_at, shot_ms
+     FROM shots
+     WHERE created_at >= ? AND created_at < ?
+     ORDER BY created_at ASC, id ASC
+     LIMIT ?`
+  ).bind(range.start, range.end, MAX_POINT_ROWS + 1).all();
+  const rows = results || [];
+  if (rows.length > MAX_POINT_ROWS) return { chart_mode: "daily", points_omitted: "point_limit" };
+  return {
+    chart_mode: "shots",
+    shot_points: rows.map((row) => ({
       id: String(row.id || ""),
       created_at: Number(row.created_at) || 0,
       shot_ms: Number(row.shot_ms) || 0,
-    }));
-  }
-  return result;
+    })),
+  };
 }
 
 async function getDailyAnalysisAggregates(env, range, recent) {
-  // Truncate fractional milliseconds before SQLite's date conversion can round across midnight.
-  const [dailyResult, recentSummary] = await Promise.all([
-    env.DB.prepare(
-      `SELECT date(CAST(created_at AS INTEGER) / 1000, 'unixepoch', '+7 hours') AS date,
-              COUNT(*) AS count,
-              ${SHOT_STATS_SQL}
-       FROM shots
-       WHERE created_at >= ? AND created_at < ?
-       GROUP BY date
-       ORDER BY date ASC`
-    ).bind(range.start, range.end).all(),
-    env.DB.prepare(
-      `SELECT COUNT(*) AS total,
-              ${CONSISTENT_COUNT_SQL}
-       FROM shots
-       WHERE created_at >= ? AND created_at < ?`
-    ).bind(recent.start, recent.end).first(),
+  // Group only the displayed range; the rolling summary needs simple counts
+  // for any days not already covered by that grouping.
+  const [daily, recentSummary] = await Promise.all([
+    getGroupedDailyStats(env, range.start, range.end),
+    getUngroupedRecentStats(env, range, recent),
   ]);
-  const daily = dailyResult.results || [];
-  return {
-    summary: sumDailyRows(daily),
-    daily,
-    recent: recentSummary || { total: 0, consistent: 0 },
-  };
+  for (const row of daily) {
+    if (row.date >= recent.minDate && row.date <= recent.maxDate) {
+      recentSummary.total += numericCount(row.count);
+      recentSummary.consistent += numericCount(row.consistent);
+    }
+  }
+  return { summary: sumDailyRows(daily), daily, recent: recentSummary };
+}
+
+async function getUngroupedRecentStats(env, range, recent) {
+  const gaps = [];
+  if (recent.start < range.start) gaps.push([recent.start, Math.min(recent.end, range.start)]);
+  if (recent.end > range.end) gaps.push([Math.max(recent.start, range.end), recent.end]);
+  const summary = { total: 0, consistent: 0 };
+  if (gaps.length === 0) return summary;
+
+  // Keep each interval indexable and avoid reading any gap between the windows.
+  const countSql = `SELECT COUNT(*) AS total,
+                           ${CONSISTENT_COUNT_SQL}
+                    FROM shots
+                    WHERE created_at >= ? AND created_at < ?`;
+  const { results } = await env.DB.prepare(gaps.map(() => countSql).join("\nUNION ALL\n"))
+    .bind(...gaps.flat()).all();
+  for (const row of results || []) {
+    summary.total += numericCount(row.total);
+    summary.consistent += numericCount(row.consistent);
+  }
+  return summary;
+}
+
+async function getGroupedDailyStats(env, start, end) {
+  // Truncate fractional milliseconds before SQLite's date conversion can round across midnight.
+  const { results } = await env.DB.prepare(
+    `SELECT date(CAST(created_at AS INTEGER) / 1000, 'unixepoch', '+7 hours') AS date,
+            COUNT(*) AS count,
+            ${SHOT_STATS_SQL}
+     FROM shots
+     WHERE created_at >= ? AND created_at < ?
+     GROUP BY date
+     ORDER BY date ASC`
+  ).bind(start, end).all();
+  return results || [];
 }
 
 function sumDailyRows(rows) {

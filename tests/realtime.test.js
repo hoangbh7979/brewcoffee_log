@@ -229,7 +229,7 @@ test("applyRealtimeShot updates exact table and analysis totals without a fetch"
     avg_ms: 25_000,
   };
 
-  const result = applyRealtimeShot(state, message);
+  const result = applyRealtimeShot(state, message, Date.parse("2026-08-05T05:00:00Z"));
 
   assert.equal(result.applied, true);
   assert.equal(result.shotsChanged, true);
@@ -246,4 +246,41 @@ test("applyRealtimeShot updates exact table and analysis totals without a fetch"
   assert.equal(result.state.analysis.shot_points.at(-1).id, "shot-3");
   assert.equal(applyRealtimeShot(result.state, message).reason, "duplicate");
   assert.equal(state.total, 2, "the helper does not mutate its input state");
+});
+
+test("live shots update the log without fabricating a lazy analysis snapshot", () => {
+  const state = {
+    date: "2026-08-05", rows: [], analysis: null,
+    analysisRange: { start_date: "2026-08-05", end_date: "2026-08-05" },
+  };
+  const createdAt = Date.parse("2026-08-05T02:00:00Z");
+  const result = applyRealtimeShot(state, {
+    id: "first", created_at: createdAt, shot_ms: 25_500,
+  }, createdAt);
+  assert.equal(result.shotsChanged, true);
+  assert.equal(result.state.total, 1);
+  assert.equal(result.analysisChanged, false);
+  assert.equal(result.state.analysis, null);
+});
+
+test("live additions respect the scatter cap and the Bangkok rolling window", () => {
+  const date = "2026-08-05";
+  const createdAt = Date.parse(date + "T02:00:00Z");
+  const range = { start_date: date, end_date: date };
+  const window = { min_date: date, max_date: "2026-09-10" };
+  const state = {
+    date, analysisRange: range, analysisWindow: window,
+    analysis: {
+      range, window, chart_mode: "shots", total: 2_000, recent_30d: { total: 3, consistent: 2 },
+      shot_points: Array.from({ length: 2_000 }, (_, i) => ({ id: String(i), created_at: createdAt, shot_ms: 25_000 })),
+    },
+  };
+  const result = applyRealtimeShot(state, { id: "late-shot", created_at: createdAt, shot_ms: 25_500 },
+    Date.parse("2026-09-10T00:00:00Z"));
+  assert.equal(result.state.analysis.total, 2_001);
+  assert.equal(result.state.analysis.chart_mode, "daily");
+  assert.equal(result.state.analysis.points_omitted, "point_limit");
+  assert.equal("shot_points" in result.state.analysis, false);
+  assert.deepEqual(result.state.analysis.recent_30d, { total: 3, consistent: 2 },
+    "a backdated shot outside the 30 days ending today does not inflate the rolling total");
 });
