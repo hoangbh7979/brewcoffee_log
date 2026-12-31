@@ -1,6 +1,9 @@
+import { isAllowedOrigin } from "./origin.js";
+
 export function corsHeaders(origin, allowedOrigin) {
+  if (!origin || !isAllowedOrigin(origin, allowedOrigin)) return { Vary: "Origin" };
   return {
-    "Access-Control-Allow-Origin": origin === allowedOrigin ? origin : allowedOrigin,
+    "Access-Control-Allow-Origin": allowedOrigin,
     "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
     "Access-Control-Allow-Headers": "content-type,x-api-key",
     "Access-Control-Max-Age": "86400",

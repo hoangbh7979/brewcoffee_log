@@ -1,7 +1,5 @@
-import { DEV_ORIGINS } from "./config.js";
-
-export function isAllowedOrigin(origin, allowedOrigin) {
-  if (!origin) return true;
-  if (origin === allowedOrigin) return true;
-  return DEV_ORIGINS.has(origin);
+// Non-browser clients may omit Origin. Browsers must use the exact origin
+// serving this request, even while two Custom Domains point to the same Worker.
+export function isAllowedOrigin(origin, requestOrigin) {
+  return !origin || origin === requestOrigin;
 }

@@ -1,4 +1,3 @@
-import { ALLOWED_ORIGIN } from "./config.js";
 import { isAllowedOrigin } from "./origin.js";
 
 export class ShotHub {
@@ -8,10 +7,10 @@ export class ShotHub {
   }
 
   async fetch(request) {
+    const url = new URL(request.url);
     const upgrade = (request.headers.get("Upgrade") || "").toLowerCase();
     if (upgrade === "websocket") {
-      const origin = request.headers.get("Origin") || "";
-      if (!isAllowedOrigin(origin, ALLOWED_ORIGIN)) {
+      if (!isAllowedOrigin(request.headers.get("Origin"), url.origin)) {
         return new Response("Forbidden", { status: 403 });
       }
 
@@ -22,7 +21,6 @@ export class ShotHub {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/broadcast") {
       const message = await request.text();
       if (message) this.broadcast(message);

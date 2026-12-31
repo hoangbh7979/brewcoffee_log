@@ -1,4 +1,4 @@
-import { ALLOWED_ORIGIN, HUB_NAME } from "./config.js";
+import { HUB_NAME } from "./config.js";
 import { clampInt } from "./format.js";
 import { handleHttpIngest } from "./ingest.js";
 import { corsHeaders, json, methodNotAllowed, text } from "./http.js";
@@ -19,27 +19,25 @@ const SECURITY_HEADERS = {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    const origin = request.headers.get("Origin");
     try {
-      return await routeRequest(request, env);
+      return await routeRequest(request, env, url, origin);
     } catch (error) {
       console.error("request_failed", error && error.stack ? error.stack : error);
-      const origin = request.headers.get("Origin") || "";
-      if (new URL(request.url).pathname.startsWith("/api/")) {
-        return json({ ok: false, error: "internal_error" }, origin, ALLOWED_ORIGIN, 500);
+      if (url.pathname.startsWith("/api/")) {
+        return json({ ok: false, error: "internal_error" }, origin, url.origin, 500);
       }
       return new Response("Service temporarily unavailable", { status: 500 });
     }
   },
 };
 
-async function routeRequest(request, env) {
-  const url = new URL(request.url);
-  const origin = request.headers.get("Origin") || "";
-
+async function routeRequest(request, env, url, origin) {
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
-      headers: corsHeaders(origin, ALLOWED_ORIGIN),
+      headers: corsHeaders(origin, url.origin),
     });
   }
 
@@ -101,7 +99,7 @@ async function routeRequest(request, env) {
   if (url.pathname === "/api/ws") {
     if (request.method !== "GET") return methodNotAllowed(["GET"]);
     if (!env.SHOT_HUB) return new Response("Hub not bound", { status: 500 });
-    if (!isAllowedOrigin(origin, ALLOWED_ORIGIN)) return new Response("Forbidden", { status: 403 });
+    if (!isAllowedOrigin(origin, url.origin)) return new Response("Forbidden", { status: 403 });
     const id = env.SHOT_HUB.idFromName(HUB_NAME);
     return env.SHOT_HUB.get(id).fetch(request);
   }
@@ -113,22 +111,22 @@ async function routeRequest(request, env) {
 
   if (url.pathname === "/api/health") {
     if (request.method !== "GET") return methodNotAllowed(["GET"]);
-    return healthResponse(env, origin);
+    return healthResponse(env, origin, url.origin);
   }
 
   if (url.pathname === "/api/ingest") {
     if (request.method !== "POST") return methodNotAllowed(["POST"]);
-    return handleHttpIngest(request, env, origin, ALLOWED_ORIGIN);
+    return handleHttpIngest(request, env, origin, url.origin);
   }
 
   if (url.pathname === "/api/shots") {
     if (request.method !== "GET") return methodNotAllowed(["GET"]);
-    if (!env.DB) return json({ ok: false, error: "db_not_bound" }, origin, ALLOWED_ORIGIN, 500);
+    if (!env.DB) return json({ ok: false, error: "db_not_bound" }, origin, url.origin, 500);
 
     if (url.searchParams.has("limit")) {
       const limit = clampInt(url.searchParams.get("limit"), 1, 500, 500);
       const results = await listShots(env, limit);
-      return json({ ok: true, data: results }, origin, ALLOWED_ORIGIN);
+      return json({ ok: true, data: results }, origin, url.origin);
     }
 
     const result = await getShotsForDate(env, {
@@ -136,33 +134,33 @@ async function routeRequest(request, env) {
       bucket: url.searchParams.get("bucket") || "all",
       page: url.searchParams.get("page") || "",
     });
-    return json({ ok: true, ...result }, origin, ALLOWED_ORIGIN);
+    return json({ ok: true, ...result }, origin, url.origin);
   }
 
   if (url.pathname === "/api/analysis") {
     if (request.method !== "GET") return methodNotAllowed(["GET"]);
-    if (!env.DB) return json({ ok: false, error: "db_not_bound" }, origin, ALLOWED_ORIGIN, 500);
+    if (!env.DB) return json({ ok: false, error: "db_not_bound" }, origin, url.origin, 500);
     const result = await getShotAnalysis(env, {
       start: url.searchParams.get("start") || "",
       end: url.searchParams.get("end") || "",
       allHistory: url.searchParams.get("all") === "1",
       includePoints: url.searchParams.get("include_points") === "1",
     });
-    return json({ ok: true, data: result }, origin, ALLOWED_ORIGIN);
+    return json({ ok: true, data: result }, origin, url.origin);
   }
 
   return new Response("Not found", { status: 404 });
 }
 
-async function healthResponse(env, origin) {
+async function healthResponse(env, origin, allowedOrigin) {
   if (!env.DB || !env.SHOT_HUB) {
-    return json({ ok: false, error: "binding_missing" }, origin, ALLOWED_ORIGIN, 503);
+    return json({ ok: false, error: "binding_missing" }, origin, allowedOrigin, 503);
   }
   try {
     await env.DB.prepare("SELECT id FROM shots LIMIT 1").first();
-    return json({ ok: true, ts: Date.now(), db: true, realtime: true }, origin, ALLOWED_ORIGIN);
+    return json({ ok: true, ts: Date.now(), db: true, realtime: true }, origin, allowedOrigin);
   } catch {
-    return json({ ok: false, error: "db_unavailable" }, origin, ALLOWED_ORIGIN, 503);
+    return json({ ok: false, error: "db_unavailable" }, origin, allowedOrigin, 503);
   }
 }
 

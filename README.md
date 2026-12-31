@@ -20,6 +20,16 @@ A dashboard for tracking espresso extraction times from a Casadio Undici machine
 
 The existing ESP32 continues to send JSON to `/api/ws-ingest` with the `x-api-key` header. The payload is unchanged: `shot_ms`, `brew_counter`, `avg_ms`, and optional `epoch` in seconds. These dashboard optimizations do not require a firmware update.
 
+## Changing the dashboard domain
+
+After deploying this version once, manage hostnames in Cloudflare. The dashboard uses relative API paths and opens `/api/ws` on the current host. The Worker and ShotHub check the browser's exact origin (scheme, hostname and port) per request. No domain list or yearly code change is needed.
+
+1. Activate the new domain in Cloudflare. Under **Workers & Pages → logbrew → Settings → Domains & Routes → Add → Custom Domain**, add the new hostname. A Custom Domain covers the dashboard and `/api/*`; no separate API route is needed for this Worker.
+2. Keep the old hostname working while checking HTTPS, **Live**, and the latest saved shot on the new site. Verify a real shot survives a reload.
+3. Before the old domain expires, move any clients still using it, then remove its Custom Domain and any old routes to this Worker.
+
+Changing the dashboard does not redirect the ESP32. To keep the device independent of annual changes, configure it once with a stable, enabled hostname for this Worker (e.g. `wss://logbrew.<your-subdomain>.workers.dev/api/ws-ingest` and `https://logbrew.<your-subdomain>.workers.dev/api/ingest` for HTTP fallback). Keep using the `x-api-key` header.
+
 ## Run locally
 
 ```bash
